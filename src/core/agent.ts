@@ -337,6 +337,7 @@ export class Agent {
       }
     }
 
+    const userMsgIndex = this.messages.length;
     this.messages.push({
       role: "user",
       content: userInput,
@@ -365,16 +366,24 @@ export class Agent {
               onReasoningDelta: hooks.onReasoningDelta,
             }
           : undefined;
-      const response = await this.provider.complete(
-        {
-          model: this.model,
-          messages: this.messages,
-          tools: toolSpecs,
-          reasoningEffort: this.reasoningEffort,
-          signal,
-        },
-        streamCallbacks,
-      );
+      let response;
+      try {
+        response = await this.provider.complete(
+          {
+            model: this.model,
+            messages: this.messages,
+            tools: toolSpecs,
+            reasoningEffort: this.reasoningEffort,
+            signal,
+          },
+          streamCallbacks,
+        );
+      } catch (err) {
+        if (step === 0 && this.messages.length === userMsgIndex + 1) {
+          this.messages.pop();
+        }
+        throw err;
+      }
 
       this.recordUsage(response.usage);
       lastAssistantText = response.content;

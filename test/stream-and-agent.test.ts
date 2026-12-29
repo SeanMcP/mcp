@@ -6,7 +6,10 @@ import { describe, it } from "node:test";
 import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
 import { Agent } from "../src/core/agent.ts";
 import { SafetyEvaluator } from "../src/core/safety.ts";
-import { parseOpenAISseStream } from "../src/providers/openrouter.ts";
+import {
+  OpenAICompatibleProvider,
+  parseOpenAISseStream,
+} from "../src/providers/openrouter.ts";
 import type {
   CompletionRequest,
   CompletionResponse,
@@ -161,5 +164,75 @@ describe("SSE stream parser & agent loop", () => {
     quiet.start("Thinking...");
     quiet.stop();
     assert.deepEqual(nonTtyWrites, []);
+  });
+
+  it("formats provider JSON API errors cleanly with an actionable hint for invalid model IDs", async () => {
+    const provider = new OpenAICompatibleProvider({
+      name: "openrouter",
+      apiKey: "test-key",
+      fetchImpl: (async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message: "google/gemini-neon is not a valid model ID",
+              code: 400,
+            },
+            user_id: "org_123",
+          }),
+          { status: 400, statusText: "" },
+        )) as typeof fetch,
+    });
+
+    await assert.rejects(
+      () =>
+        provider.complete({
+          model: "google/gemini-neon",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /openrouter API error \(400\): google\/gemini-neon is not a valid model ID/);
+        assert.match(err.message, /\/model/);
+        assert.doesNotMatch(err.message, /user_id|org_123|\{"error"/);
+        return true;
+      },
+    );
+  });
+
+  it("rolls back the user message when provider.complete fails before any assistant response", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-rollback-"));
+    try {
+      const provider: Provider = {
+        name: "mock",
+        async complete(): Promise<CompletionResponse> {
+          throw new Error("openrouter API error (400): bad model");
+        },
+      };
+
+      const agent = new Agent({
+        provider,
+        model: "bad/model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools: new ToolRegistry(),
+        safety: new SafetyEvaluator({
+          provider,
+          model: "safety",
+          enabled: false,
+        }),
+      });
+
+      await assert.rejects(() => agent.runTurn("hello"), /bad model/);
+      assert.deepEqual(agent.getConversationMessages(), []);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

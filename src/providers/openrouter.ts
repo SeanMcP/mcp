@@ -280,6 +280,44 @@ export async function parseOpenAISseStream(
   };
 }
 
+function formatApiErrorMessage(
+  providerName: string,
+  endpoint: string,
+  status: number,
+  statusText: string,
+  rawBody: string,
+): string {
+  const statusLabel = statusText ? `${status} ${statusText}` : `${status}`;
+  let detail = rawBody.trim().slice(0, 500);
+  if (rawBody.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawBody) as {
+        error?: { message?: string; metadata?: { raw?: string } } | string;
+        message?: string;
+      };
+      const extracted =
+        typeof parsed.error === "string"
+          ? parsed.error
+          : parsed.error?.message ?? parsed.message;
+      if (typeof extracted === "string" && extracted.trim()) {
+        detail = extracted.trim();
+      }
+    } catch {
+      // Fall back to raw text snippet
+    }
+  }
+
+  let hint = "";
+  if (/not a valid model id|model.*not found|invalid model|unknown model/i.test(detail)) {
+    hint = " Use /model to switch models.";
+  } else if (status === 401 || status === 403) {
+    hint = " Check your API key in ~/.agents/auth.json or environment variables.";
+  }
+
+  const prefix = endpoint ? `${providerName} ${endpoint} API error` : `${providerName} API error`;
+  return `${prefix} (${statusLabel}): ${detail || "Request failed"}${hint}`;
+}
+
 export class OpenAICompatibleProvider implements Provider {
   readonly name: string;
   private readonly apiKey: string;
@@ -366,7 +404,13 @@ export class OpenAICompatibleProvider implements Provider {
     if (!res.ok) {
       const errorText = await res.text().catch(() => "");
       throw new Error(
-        `${this.name} API error (${res.status} ${res.statusText}): ${errorText.slice(0, 500)}`,
+        formatApiErrorMessage(
+          this.name,
+          "",
+          res.status,
+          res.statusText,
+          errorText,
+        ),
       );
     }
 
@@ -444,7 +488,13 @@ export class OpenAICompatibleProvider implements Provider {
     if (!res.ok) {
       const errorText = await res.text().catch(() => "");
       throw new Error(
-        `${this.name} models API error (${res.status} ${res.statusText}): ${errorText.slice(0, 500)}`,
+        formatApiErrorMessage(
+          this.name,
+          "models",
+          res.status,
+          res.statusText,
+          errorText,
+        ),
       );
     }
 

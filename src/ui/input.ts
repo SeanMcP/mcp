@@ -1155,3 +1155,164 @@ function longestCommonPrefix(strings: string[]): string {
   }
   return prefix;
 }
+
+export interface TurnInputQueueOptions {
+  input?: NodeJS.ReadableStream & {
+    isTTY?: boolean;
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => void;
+    resume?: () => void;
+    pause?: () => void;
+  };
+  onEnqueue?: (message: string, queueLength: number) => void;
+  onCancel?: () => void;
+}
+
+/**
+ * Captures user keystrokes in raw mode while the agent is actively working so
+ * the user can type and press Enter to queue follow-up messages. Can be paused
+ * cleanly whenever an interactive approval or memory-scope prompt needs stdin.
+ */
+export class TurnInputQueue {
+  private readonly input: NonNullable<TurnInputQueueOptions["input"]>;
+  private readonly onEnqueue?: (message: string, queueLength: number) => void;
+  private readonly onCancel?: () => void;
+  private readonly parser = new BracketedPasteStreamParser();
+  private readonly pending: string[] = [];
+  private draft = "";
+  private active = false;
+  private paused = false;
+  private wasRaw = false;
+
+  constructor(options: TurnInputQueueOptions = {}) {
+    this.input = options.input ?? process.stdin;
+    this.onEnqueue = options.onEnqueue;
+    this.onCancel = options.onCancel;
+  }
+
+  get length(): number {
+    return this.pending.length;
+  }
+
+  getDraft(): string {
+    return this.draft;
+  }
+
+  shift(): string | undefined {
+    return this.pending.shift();
+  }
+
+  clear(): void {
+    this.pending.length = 0;
+    this.draft = "";
+  }
+
+  start(): void {
+    if (this.active) return;
+    this.active = true;
+    this.paused = false;
+    this.wasRaw = Boolean(this.input.isRaw);
+    if (this.input.isTTY) {
+      this.input.setRawMode?.(true);
+    }
+    this.input.resume?.();
+    this.input.on("data", this.onData);
+  }
+
+  pause(): void {
+    if (!this.active || this.paused) return;
+    this.paused = true;
+    this.input.off("data", this.onData);
+    if (this.input.isTTY && !this.wasRaw) {
+      this.input.setRawMode?.(false);
+    }
+  }
+
+  resume(): void {
+    if (!this.active || !this.paused) return;
+    this.paused = false;
+    if (this.input.isTTY) {
+      this.input.setRawMode?.(true);
+    }
+    this.input.resume?.();
+    this.input.on("data", this.onData);
+  }
+
+  stop(): void {
+    if (!this.active) return;
+    this.active = false;
+    this.paused = false;
+    this.input.off("data", this.onData);
+    if (this.input.isTTY && !this.wasRaw) {
+      this.input.setRawMode?.(false);
+    }
+    this.input.pause?.();
+  }
+
+  private readonly onData = (chunk: Buffer | string): void => {
+    const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    const events = this.parser.feed(str);
+
+    for (const ev of events) {
+      if (ev.type === "paste") {
+        this.draft += normalizePastedText(ev.data);
+        continue;
+      }
+
+      const data = ev.data;
+      let i = 0;
+      while (i < data.length) {
+        const ch = data[i];
+        if (ch === "\x03") {
+          this.draft = "";
+          this.onCancel?.();
+          i++;
+          continue;
+        }
+        if (ch === "\r" || ch === "\n") {
+          const msg = this.draft.trim();
+          this.draft = "";
+          if (msg) {
+            this.pending.push(msg);
+            this.onEnqueue?.(msg, this.pending.length);
+          }
+          i++;
+          continue;
+        }
+        if (ch === "\x7f" || ch === "\x08") {
+          if (this.draft.length > 0) {
+            const chars = [...this.draft];
+            chars.pop();
+            this.draft = chars.join("");
+          }
+          i++;
+          continue;
+        }
+        if (ch === "\x15") {
+          this.draft = "";
+          i++;
+          continue;
+        }
+        if (ch === "\x1b") {
+          const rest = data.slice(i);
+          const csi = rest.match(/^\x1b\x1b?\[[0-9;]*[A-Za-z~]/);
+          if (csi) {
+            i += csi[0].length;
+            continue;
+          }
+          const ss3 = rest.match(/^\x1bO[A-Za-z]/);
+          if (ss3) {
+            i += ss3[0].length;
+            continue;
+          }
+          i += rest.length >= 2 ? 2 : 1;
+          continue;
+        }
+        if (ch >= " ") {
+          this.draft += ch;
+        }
+        i++;
+      }
+    }
+  };
+}

@@ -89,6 +89,47 @@ describe("@ tab completion", () => {
     }
   });
 
+  it("completes model IDs and routing tiers for /route and /model commands", async () => {
+    const commands = createDefaultCommandRegistry();
+    const models = [
+      "anthropic/claude-sonnet-4",
+      "google/gemini-2.5-flash",
+      "google/gemini-2.5-flash-lite",
+      "google/gemini-2.5-pro",
+    ];
+    const completer = createAtCompleter(process.cwd(), commands, {
+      getModels: async () => models,
+    });
+
+    // /route set <tier>
+    assert.deepEqual(await completer("/route set "), [
+      ["fast ", "balanced ", "heavy "],
+      "",
+    ]);
+    assert.deepEqual(await completer("/route set ba"), [["balanced "], "ba"]);
+
+    // /route set <tier> <model-id>
+    assert.deepEqual(await completer("/route set fast google/gemini-2.5-f"), [
+      ["google/gemini-2.5-flash", "google/gemini-2.5-flash-lite"],
+      "google/gemini-2.5-f",
+    ]);
+
+    // /route model <model-id>
+    assert.deepEqual(await completer("/route model anth"), [
+      ["anthropic/claude-sonnet-4"],
+      "anth",
+    ]);
+
+    // /route setup <provider>
+    assert.deepEqual(await completer("/route setup g"), [["google"], "g"]);
+
+    // /model <model-id>
+    assert.deepEqual(await completer("/model google/gemini-2.5-p"), [
+      ["google/gemini-2.5-pro"],
+      "google/gemini-2.5-p",
+    ]);
+  });
+
   it("completes / commands, aliases, and subcommands via getSlashCompletions and createAtCompleter", async () => {
     const commands = createDefaultCommandRegistry();
 

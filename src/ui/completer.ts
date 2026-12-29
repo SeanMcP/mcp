@@ -103,14 +103,102 @@ export function getSlashCompletions(
   return { items, substring: afterCmd };
 }
 
+export interface CompleterOptions {
+  /** Return available model IDs (e.g. from OpenRouter) for /route and /model completion. */
+  getModels?: () => Promise<string[]> | string[];
+}
+
+const ROUTING_TIER_NAMES = ["fast", "balanced", "heavy"];
+
+async function getDynamicSlashCompletions(
+  line: string,
+  options: CompleterOptions,
+): Promise<SlashCompletionResult | null> {
+  const match = line.match(/^\s*\/([^\n]*)$/);
+  if (!match) return null;
+
+  const body = match[1];
+  const trailingSpace = /\s$/.test(body);
+  const tokens = body.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  const cmd = tokens[0].toLowerCase();
+  const current = trailingSpace ? "" : tokens[tokens.length - 1];
+  const argCount = trailingSpace ? tokens.length : tokens.length - 1;
+
+  // /route set <tier> [<model-id>]
+  if (cmd === "route" && tokens[1]?.toLowerCase() === "set") {
+    if (argCount === 2) {
+      const prefix = current.toLowerCase();
+      const items = ROUTING_TIER_NAMES.filter((t) => t.startsWith(prefix)).map(
+        (t) => ({
+          label: t,
+          insertText: `${t} `,
+        }),
+      );
+      return { items, substring: current };
+    }
+    if (argCount === 3 && options.getModels) {
+      const models = await options.getModels().catch(() => []);
+      const prefix = current.toLowerCase();
+      const items = models
+        .filter((m) => m.toLowerCase().startsWith(prefix))
+        .map((m) => ({ label: m, insertText: m }));
+      return { items, substring: current };
+    }
+  }
+
+  // /route model <model-id>
+  if (cmd === "route" && tokens[1]?.toLowerCase() === "model" && argCount === 2 && options.getModels) {
+    const models = await options.getModels().catch(() => []);
+    const prefix = current.toLowerCase();
+    const items = models
+      .filter((m) => m.toLowerCase().startsWith(prefix))
+      .map((m) => ({ label: m, insertText: m }));
+    return { items, substring: current };
+  }
+
+  // /route setup <provider>
+  if (cmd === "route" && tokens[1]?.toLowerCase() === "setup" && argCount === 2 && options.getModels) {
+    const models = await options.getModels().catch(() => []);
+    const providers = [
+      ...new Set(
+        models
+          .map((m) => m.split("/")[0]?.toLowerCase())
+          .filter((p): p is string => Boolean(p)),
+      ),
+    ].sort();
+    const prefix = current.toLowerCase();
+    const items = providers
+      .filter((p) => p.startsWith(prefix))
+      .map((p) => ({ label: p, insertText: p }));
+    return { items, substring: current };
+  }
+
+  // /model <model-id> (when not matching a subcommand prefix or when containing "/")
+  if ((cmd === "model" || cmd === "m") && argCount === 1 && options.getModels) {
+    const models = await options.getModels().catch(() => []);
+    const prefix = current.toLowerCase();
+    const items = models
+      .filter((m) => m.toLowerCase().startsWith(prefix))
+      .map((m) => ({ label: m, insertText: m }));
+    if (items.length > 0) {
+      return { items, substring: current };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Create a readline-compatible `completer` function supporting both:
- * - `/command` (and subcommand) completion via `commands`
+ * - `/command` (and subcommand / model ID) completion via `commands`
  * - `@path` file/directory completion relative to `cwd`
  */
 export function createAtCompleter(
   cwd: string,
   commands?: SlashCommandRegistry,
+  options: CompleterOptions = {},
 ): (line: string) => Promise<[string[], string]> {
   const rootDir = resolve(cwd);
 
@@ -119,6 +207,10 @@ export function createAtCompleter(
       const { items, substring } = getSlashCompletions(commands, line);
       if (items.length > 0) {
         return [items.map((item) => item.insertText), substring];
+      }
+      const dynamic = await getDynamicSlashCompletions(line, options);
+      if (dynamic && dynamic.items.length > 0) {
+        return [dynamic.items.map((item) => item.insertText), dynamic.substring];
       }
       return [[], line];
     }

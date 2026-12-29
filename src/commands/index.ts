@@ -35,7 +35,10 @@ export interface SlashCommandContext {
   reloadMcp?: () => Promise<McpServerStatus[]>;
   write: (line: string) => void;
   clearScreen?: () => void;
-  ask?: (question: string) => Promise<string>;
+  ask?: (
+    question: string,
+    completer?: (line: string) => [string[], string],
+  ) => Promise<string>;
   askMemoryScope?: (proposal: MemoryProposal) => Promise<MemoryScopeDecision>;
   runPrompt?: (prompt: string) => void | Promise<void>;
   exit: () => void;
@@ -779,8 +782,29 @@ export function createDefaultCommandRegistry(
         return;
       }
 
+      const fetchAvailableModelIds = async (): Promise<Set<string> | null> => {
+        if (!ctx.agent.provider.listModels) return null;
+        try {
+          const all = await ctx.agent.provider.listModels();
+          return new Set(all.map((m) => m.id));
+        } catch (err) {
+          ctx.write(
+            `Warning: could not fetch models from ${ctx.agent.provider.name} (${(err as Error).message}).`,
+          );
+          return null;
+        }
+      };
+
       if (sub === "model" && parts[1]) {
-        router.routerModel = parts[1];
+        const modelId = parts[1];
+        const available = await fetchAvailableModelIds();
+        if (available && !available.has(modelId)) {
+          ctx.write(
+            `Model "${modelId}" was not found in ${ctx.agent.provider.name}'s model list. Run "/model browse" to see valid model IDs.`,
+          );
+          return;
+        }
+        router.routerModel = modelId;
         const path = await saveRoutingConfig(router.toConfig());
         ctx.write(
           `Router model set to ${router.routerModel} (saved to ${formatPath(path)}).`,
@@ -799,6 +823,13 @@ export function createDefaultCommandRegistry(
         if (!providerKey || !router.tiers[providerKey]) {
           ctx.write(
             'No active routing provider configured. Run "/route setup <provider>" first.',
+          );
+          return;
+        }
+        const available = await fetchAvailableModelIds();
+        if (available && !available.has(modelId)) {
+          ctx.write(
+            `Model "${modelId}" was not found in ${ctx.agent.provider.name}'s model list. Run "/model browse" to see valid model IDs.`,
           );
           return;
         }
@@ -824,11 +855,12 @@ export function createDefaultCommandRegistry(
           return;
         }
 
+        let allModels: ModelInfo[] | null = null;
         let models: ModelInfo[] = [];
         if (ctx.agent.provider.listModels) {
           try {
-            const all = await ctx.agent.provider.listModels();
-            models = all
+            allModels = await ctx.agent.provider.listModels();
+            models = allModels
               .filter((m) => m.id.toLowerCase().startsWith(`${providerKey}/`))
               .sort((a, b) => a.id.localeCompare(b.id));
           } catch (err) {
@@ -837,6 +869,7 @@ export function createDefaultCommandRegistry(
             );
           }
         }
+        const validIds = allModels ? new Set(allModels.map((m) => m.id)) : null;
 
         if (models.length > 0) {
           const maxShown = 40;
@@ -851,31 +884,55 @@ export function createDefaultCommandRegistry(
 
         const existing = router.tiers[providerKey];
         const picked: Partial<Record<RoutingTier, string>> = {};
+        const modelIdsForCompletion =
+          models.length > 0
+            ? models.map((m) => m.id)
+            : (allModels ?? []).map((m) => m.id);
+        const setupCompleter = (line: string): [string[], string] => {
+          const prefix = line.trim().toLowerCase();
+          const hits = modelIdsForCompletion.filter((id) =>
+            id.toLowerCase().startsWith(prefix),
+          );
+          return [hits, line];
+        };
         for (const tier of ROUTING_TIERS) {
           const def = existing?.[tier];
           const promptText = def
             ? `Select ${tier} model [number or ID, Enter for ${def}]: `
             : `Select ${tier} model [number or ID]: `;
-          const raw = (await ctx.ask(promptText)).trim();
-          if (!raw) {
-            if (def) {
-              picked[tier] = def;
+          while (true) {
+            const raw = (await ctx.ask(promptText, setupCompleter)).trim();
+            let candidate: string;
+            if (!raw) {
+              if (def) {
+                candidate = def;
+              } else {
+                ctx.write("Setup cancelled.");
+                return;
+              }
+            } else {
+              const idx = Number.parseInt(raw, 10);
+              if (
+                models.length > 0 &&
+                Number.isInteger(idx) &&
+                String(idx) === raw &&
+                idx >= 1 &&
+                idx <= models.length
+              ) {
+                candidate = models[idx - 1].id;
+              } else {
+                candidate = raw;
+              }
+            }
+
+            if (validIds && !validIds.has(candidate)) {
+              ctx.write(
+                `Model "${candidate}" was not found in ${ctx.agent.provider.name}'s model list. Please pick a valid number or model ID.`,
+              );
               continue;
             }
-            ctx.write("Setup cancelled.");
-            return;
-          }
-          const idx = Number.parseInt(raw, 10);
-          if (
-            models.length > 0 &&
-            Number.isInteger(idx) &&
-            String(idx) === raw &&
-            idx >= 1 &&
-            idx <= models.length
-          ) {
-            picked[tier] = models[idx - 1].id;
-          } else {
-            picked[tier] = raw;
+            picked[tier] = candidate;
+            break;
           }
         }
 

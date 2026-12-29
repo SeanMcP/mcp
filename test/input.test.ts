@@ -12,6 +12,7 @@ import {
   BRACKETED_PASTE_ON,
   BracketedPasteStreamParser,
   PromptBuffer,
+  TurnInputQueue,
   readInteractivePrompt,
 } from "../src/ui/input.ts";
 
@@ -411,5 +412,54 @@ describe("bracketed paste & image attachments", () => {
       const res = await promise;
       assert.equal(res.text, "one A two B three");
     }
+  });
+
+  it("queues messages typed during an active turn and supports pause/resume and Ctrl+C cancel", () => {
+    const input = new PassThrough() as PassThrough & {
+      isTTY?: boolean;
+      setRawMode?: (mode: boolean) => void;
+    };
+    input.isTTY = true;
+    input.setRawMode = () => {};
+
+    const queued: string[] = [];
+    let cancelled = 0;
+    const queue = new TurnInputQueue({
+      input,
+      onEnqueue: (msg) => queued.push(msg),
+      onCancel: () => {
+        cancelled++;
+      },
+    });
+
+    queue.start();
+    input.write("first follow-up\r");
+    input.write("second\x7fd follow-up\r");
+    assert.deepEqual(queued, ["first follow-up", "second follow-up"]);
+
+    // While paused (e.g. during approval prompt), input is consumed by the prompt, not the queue
+    queue.pause();
+    const promptChunks: string[] = [];
+    const onPromptData = (c: Buffer) => promptChunks.push(c.toString("utf8"));
+    input.on("data", onPromptData);
+    input.write("y\r");
+    input.off("data", onPromptData);
+    assert.deepEqual(promptChunks, ["y\r"]);
+    assert.deepEqual(queued, ["first follow-up", "second follow-up"]);
+
+    queue.resume();
+    input.write("third\r");
+    assert.deepEqual(queued, ["first follow-up", "second follow-up", "third"]);
+
+    // Ctrl+C cancels active turn
+    input.write("\x03");
+    assert.equal(cancelled, 1);
+
+    assert.equal(queue.shift(), "first follow-up");
+    assert.equal(queue.shift(), "second follow-up");
+    assert.equal(queue.shift(), "third");
+    assert.equal(queue.shift(), undefined);
+
+    queue.stop();
   });
 });

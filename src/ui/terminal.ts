@@ -15,7 +15,7 @@ import type {
 import { createAtCompleter, getSlashCompletions } from "./completer.ts";
 import { formatUnifiedDiff } from "./diff.ts";
 import { getGitFooterSummary } from "./git.ts";
-import { readInteractivePrompt } from "./input.ts";
+import { readInteractivePrompt, TurnInputQueue } from "./input.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { formatPath, shortenHomeInText } from "./path.ts";
 import { ThinkingSpinner } from "./spinner.ts";
@@ -559,8 +559,19 @@ export async function runInteractive(
   let activeSession = initialSession;
   printBanner(agent, mcpServerCount, activeSession, resumed);
 
+  const getModelIds = async (): Promise<string[]> => {
+    if (!agent.provider.listModels) return [];
+    try {
+      const models = await agent.provider.listModels();
+      return models.map((m) => m.id);
+    } catch {
+      return [];
+    }
+  };
   const completer = (line: string) =>
-    createAtCompleter(agent.context.cwd, commands)(line);
+    createAtCompleter(agent.context.cwd, commands, { getModels: getModelIds })(
+      line,
+    );
   const suggest = (lineBeforeCursor: string) =>
     getSlashCompletions(commands, lineBeforeCursor);
   const promptHistory: string[] = initialSession.messages
@@ -571,21 +582,31 @@ export async function runInteractive(
   let running = true;
   let reloading = false;
   let activeAbort: AbortController | null = null;
+  const queuedMessages: string[] = [];
 
-  const onSigintDuringTurn = () => {
+  const cancelActiveTurn = () => {
     if (activeAbort) {
+      queuedMessages.length = 0;
       activeAbort.abort();
       process.stdout.write("\r\x1b[2K");
       console.log(paint(ANSI.dim, "[cancelled]"));
     }
   };
+
+  const onSigintDuringTurn = () => {
+    cancelActiveTurn();
+  };
   process.on("SIGINT", onSigintDuringTurn);
 
-  const askInteractiveLine = async (question: string): Promise<string> => {
+  const askInteractiveLine = async (
+    question: string,
+    lineCompleter?: (line: string) => [string[], string],
+  ): Promise<string> => {
     const promptRl = createInterface({
       input: process.stdin,
       output: process.stdout,
       terminal: true,
+      ...(lineCompleter ? { completer: lineCompleter } : {}),
     });
     try {
       return await promptRl.question(question);
@@ -598,35 +619,46 @@ export async function runInteractive(
 
   try {
     while (running) {
-      const thinking = agent.reasoningEffort ?? "default";
-      const gitSummary = await getGitFooterSummary(agent.context.cwd);
-      const location = gitSummary
-        ? `${formatPath(agent.context.cwd)} ${gitSummary}`
-        : formatPath(agent.context.cwd);
-      const modelFooter = `${location} · ${agent.provider.name}:${agent.model} (${thinking})`;
-      const promptResult = await readInteractivePrompt({
-        prompt: `${paint(ANSI.bold + ANSI.magenta, "›")} `,
-        completer,
-        suggest,
-        history: promptHistory,
-        color: useColor,
-        border: true,
-        footer: modelFooter,
-      });
+      let trimmed: string;
+      let images: import("../providers/types.ts").ImageAttachment[] = [];
 
-      if (promptResult.eof) {
-        break;
-      }
-      if (promptResult.cancelled) {
-        if (promptResult.hadContent) {
-          continue;
+      const nextQueued = queuedMessages.shift();
+      if (nextQueued !== undefined) {
+        trimmed = nextQueued;
+        console.log(
+          `${paint(ANSI.bold + ANSI.magenta, "›")} ${paint(ANSI.dim, `[queued] ${trimmed}`)}`,
+        );
+      } else {
+        const thinking = agent.reasoningEffort ?? "default";
+        const gitSummary = await getGitFooterSummary(agent.context.cwd);
+        const location = gitSummary
+          ? `${formatPath(agent.context.cwd)} ${gitSummary}`
+          : formatPath(agent.context.cwd);
+        const modelFooter = `${location} · ${agent.provider.name}:${agent.model} (${thinking})`;
+        const promptResult = await readInteractivePrompt({
+          prompt: `${paint(ANSI.bold + ANSI.magenta, "›")} `,
+          completer,
+          suggest,
+          history: promptHistory,
+          color: useColor,
+          border: true,
+          footer: modelFooter,
+        });
+
+        if (promptResult.eof) {
+          break;
         }
-        break;
-      }
+        if (promptResult.cancelled) {
+          if (promptResult.hadContent) {
+            continue;
+          }
+          break;
+        }
 
-      const trimmed = promptResult.text.trim();
-      const images = promptResult.images;
-      if (!trimmed && images.length === 0) continue;
+        trimmed = promptResult.text.trim();
+        images = promptResult.images;
+        if (!trimmed && images.length === 0) continue;
+      }
 
       if (trimmed && !trimmed.includes("\n")) {
         promptHistory.push(trimmed);
@@ -656,22 +688,52 @@ export async function runInteractive(
         turnImages = images,
       ) => {
         activeAbort = new AbortController();
+        const turnQueue = process.stdin.isTTY
+          ? new TurnInputQueue({
+              input: process.stdin,
+              onEnqueue: (msg) => {
+                queuedMessages.push(msg);
+                const snippet = msg.length > 70 ? `${msg.slice(0, 69)}…` : msg;
+                process.stdout.write("\r\x1b[2K");
+                console.log(
+                  paint(
+                    ANSI.dim,
+                    `[queued #${queuedMessages.length}: ${snippet}]`,
+                  ),
+                );
+              },
+              onCancel: () => {
+                cancelActiveTurn();
+              },
+            })
+          : null;
+
+        const askWhilePaused = async (question: string): Promise<string> => {
+          turnQueue?.pause();
+          try {
+            return await askInteractiveLine(question);
+          } finally {
+            turnQueue?.resume();
+          }
+        };
+
         const { hooks, finishStreamLine, resetStream } = createTurnHooks(
           async (question) => {
-            const answer = (await askInteractiveLine(question))
+            const answer = (await askWhilePaused(question))
               .trim()
               .toLowerCase();
             if (answer === "y" || answer === "yes") return "allow";
             if (answer === "a" || answer === "always") return "always";
             return "deny";
           },
-          (proposal) => promptMemoryScope(proposal, askInteractiveLine),
+          (proposal) => promptMemoryScope(proposal, askWhilePaused),
           {
             renderMarkdown: !options.raw && useColor,
             thinkingDisplay: agent.context.settings.thinkingDisplay,
           },
         );
 
+        turnQueue?.start();
         try {
           await agent.runTurn(
             turnPrompt,
@@ -687,6 +749,7 @@ export async function runInteractive(
             console.error(`${paint(ANSI.red, "Error:")} ${error.message}\n`);
           }
         } finally {
+          turnQueue?.stop();
           activeAbort = null;
           await persistSession(sessionStore, activeSession, agent).catch(() => {});
         }

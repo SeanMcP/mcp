@@ -3,6 +3,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDefaultCommandRegistry } from "../src/commands/index.ts";
+import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
+import { Agent } from "../src/core/agent.ts";
 import {
   loadRoutingConfig,
   ModelRouter,
@@ -10,11 +13,15 @@ import {
   saveRoutingConfig,
   type RoutingConfig,
 } from "../src/core/router.ts";
+import { SafetyEvaluator } from "../src/core/safety.ts";
+import { SessionStore } from "../src/core/session.ts";
 import type {
   CompletionRequest,
   CompletionResponse,
+  ModelInfo,
   Provider,
 } from "../src/providers/types.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 
 function createFakeProvider(responses: string[]): {
   provider: Provider;
@@ -118,6 +125,104 @@ test("loadRoutingConfig and saveRoutingConfig round-trip in mcpDir", async () =>
     const loaded = await loadRoutingConfig({ mcpDir: dir });
     assert.deepEqual(loaded, SAMPLE_CONFIG);
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/route setup, set, and model verify selected models against provider.listModels()", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-route-cmd-test-"));
+  const prevMcpHome = process.env.MCP_HOME;
+  process.env.MCP_HOME = dir;
+  try {
+    const validModels: ModelInfo[] = [
+      { id: "google/gemini-2.5-flash-lite" },
+      { id: "google/gemini-2.5-flash" },
+      { id: "google/gemini-2.5-pro" },
+    ];
+    const provider: Provider = {
+      name: "openrouter",
+      async complete(): Promise<CompletionResponse> {
+        return { content: "{}", toolCalls: [] };
+      },
+      async listModels(): Promise<ModelInfo[]> {
+        return validModels;
+      },
+    };
+    const router = new ModelRouter({
+      providerClient: provider,
+      routerModel: "google/gemini-2.5-flash-lite",
+      config: { enabled: false, provider: "", tiers: {} },
+    });
+    const agent = new Agent({
+      provider,
+      model: "google/gemini-2.5-flash",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: DEFAULT_SETTINGS,
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({ provider, model: "s", enabled: false }),
+      router,
+    });
+    const sessionStore = new SessionStore({ sessionsDir: join(dir, "sessions") });
+    let session = sessionStore.create({
+      cwd: dir,
+      provider: "openrouter",
+      model: agent.model,
+    });
+    const commands = createDefaultCommandRegistry([]);
+    const outputs: string[] = [];
+
+    // Setup rejects invalid model ID and re-prompts until a valid model is chosen
+    const answers = [
+      "google/gemini-neon", // invalid -> should be rejected and re-prompted
+      "1", // valid: google/gemini-2.5-flash
+      "2", // valid: google/gemini-2.5-flash-lite
+      "3", // valid: google/gemini-2.5-pro
+    ];
+    let answerIdx = 0;
+
+    const ctx = {
+      agent,
+      sessionStore,
+      getSession: () => session,
+      setSession: (next: typeof session) => {
+        session = next;
+      },
+      write: (msg: string) => outputs.push(msg),
+      clearScreen: () => {},
+      ask: async () => answers[answerIdx++] ?? "",
+      exit: () => {},
+    };
+
+    await commands.dispatch("/route setup google", ctx);
+    assert.ok(
+      outputs.some((o) => /not found|not a valid model/i.test(o)),
+      `Expected invalid model warning, got: ${JSON.stringify(outputs)}`,
+    );
+    assert.equal(router.tiers.google?.fast, "google/gemini-2.5-flash");
+    assert.equal(router.tiers.google?.balanced, "google/gemini-2.5-flash-lite");
+    assert.equal(router.tiers.google?.heavy, "google/gemini-2.5-pro");
+
+    // /route set rejects unknown model
+    outputs.length = 0;
+    await commands.dispatch("/route set fast google/gemini-neon", ctx);
+    assert.ok(outputs.some((o) => /not found|not a valid model/i.test(o)));
+    assert.equal(router.tiers.google?.fast, "google/gemini-2.5-flash");
+
+    // /route model rejects unknown model
+    outputs.length = 0;
+    await commands.dispatch("/route model google/gemini-neon", ctx);
+    assert.ok(outputs.some((o) => /not found|not a valid model/i.test(o)));
+    assert.equal(router.routerModel, "google/gemini-2.5-flash-lite");
+  } finally {
+    if (prevMcpHome === undefined) delete process.env.MCP_HOME;
+    else process.env.MCP_HOME = prevMcpHome;
     await rm(dir, { recursive: true, force: true });
   }
 });
