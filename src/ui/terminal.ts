@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
-import type { SlashCommandRegistry } from "../commands/index.ts";
+import type { SlashCommandRegistry } from "../commands/registry.ts";
 import type { Agent, AgentHooks, ApprovalDecision } from "../core/agent.ts";
 import {
   formatSessionLine,
@@ -22,17 +22,7 @@ import { ThinkingSpinner } from "./spinner.ts";
 import { ThinkingDisplay } from "./thinking.ts";
 import type { ThinkingDisplayMode } from "../config/types.ts";
 import type { McpServerStatus } from "../tools/mcp-client.ts";
-
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  red: "\x1b[31m",
-  magenta: "\x1b[35m",
-};
+import { ANSI } from "./ansi.ts";
 
 const useColor = Boolean(process.stdout.isTTY && !process.env.NO_COLOR);
 
@@ -481,6 +471,13 @@ function createTurnHooks(
   };
 }
 
+function parseApproval(answer: string): ApprovalDecision {
+  const a = answer.trim().toLowerCase();
+  if (a === "y" || a === "yes") return "allow";
+  if (a === "a" || a === "always") return "always";
+  return "deny";
+}
+
 async function persistSession(
   store: SessionStore,
   session: SessionData,
@@ -514,10 +511,7 @@ export async function runOneShot(
         );
         return "deny";
       }
-      const answer = (await rl.question(question)).trim().toLowerCase();
-      if (answer === "y" || answer === "yes") return "allow";
-      if (answer === "a" || answer === "always") return "always";
-      return "deny";
+      return parseApproval(await rl.question(question));
     },
     rl
       ? (proposal) => promptMemoryScope(proposal, (q) => rl.question(q))
@@ -541,21 +535,23 @@ export async function runOneShot(
 }
 
 export interface InteractiveOptions {
+  commands: SlashCommandRegistry;
+  sessionStore: SessionStore;
+  session: SessionData;
+  resumed: boolean;
+  mcpServerCount: number;
   raw?: boolean;
   getMcpStatuses?: () => McpServerStatus[];
   reloadMcp?: () => Promise<McpServerStatus[]>;
-  onReload?: (sessionId: string) => void | Promise<void>;
 }
 
+/** Runs the REPL. Returns the session ID to resume if the user ran /reload. */
 export async function runInteractive(
   agent: Agent,
-  commands: SlashCommandRegistry,
-  mcpServerCount: number,
-  sessionStore: SessionStore,
-  initialSession: SessionData,
-  resumed: boolean,
-  options: InteractiveOptions = {},
-): Promise<void> {
+  options: InteractiveOptions,
+): Promise<string | null> {
+  const { commands, sessionStore, resumed, mcpServerCount } = options;
+  const initialSession = options.session;
   let activeSession = initialSession;
   printBanner(agent, mcpServerCount, activeSession, resumed);
 
@@ -718,14 +714,7 @@ export async function runInteractive(
         };
 
         const { hooks, finishStreamLine, resetStream } = createTurnHooks(
-          async (question) => {
-            const answer = (await askWhilePaused(question))
-              .trim()
-              .toLowerCase();
-            if (answer === "y" || answer === "yes") return "allow";
-            if (answer === "a" || answer === "always") return "always";
-            return "deny";
-          },
+          async (question) => parseApproval(await askWhilePaused(question)),
           (proposal) => promptMemoryScope(proposal, askWhilePaused),
           {
             renderMarkdown: !options.raw && useColor,
@@ -799,7 +788,5 @@ export async function runInteractive(
     process.off("SIGINT", onSigintDuringTurn);
   }
 
-  if (reloading && options.onReload) {
-    await options.onReload(activeSession.id);
-  }
+  return reloading ? activeSession.id : null;
 }

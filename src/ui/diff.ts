@@ -1,17 +1,11 @@
+import { ANSI } from "./ansi.ts";
+
 interface DiffOp {
   type: "equal" | "del" | "add";
   line: string;
   oldLine?: number;
   newLine?: number;
 }
-
-const ANSI = {
-  reset: "\x1b[0m",
-  dim: "\x1b[2m",
-  cyan: "\x1b[36m",
-  green: "\x1b[32m",
-  red: "\x1b[31m",
-};
 
 function splitLines(text: string): string[] {
   if (text.length === 0) return [];

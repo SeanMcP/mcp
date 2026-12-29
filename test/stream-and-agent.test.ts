@@ -236,4 +236,55 @@ describe("SSE stream parser & agent loop", () => {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it("answers every tool call even when a tool throws", async () => {
+    let calls = 0;
+    const provider: Provider = {
+      name: "mock",
+      async complete(): Promise<CompletionResponse> {
+        calls++;
+        return calls === 1
+          ? { content: "", toolCalls: [{ id: "c1", name: "boom", arguments: "{}" }] }
+          : { content: "recovered", toolCalls: [] };
+      },
+    };
+    const tools = new ToolRegistry();
+    tools.register({
+      name: "boom",
+      description: "Always throws",
+      parameters: { type: "object", properties: {} },
+      source: "custom",
+      // Not async: custom tools are untyped at runtime and may throw synchronously.
+      execute() {
+        throw new Error("kaboom");
+      },
+    });
+    const agent = new Agent({
+      provider,
+      model: "m",
+      context: {
+        agentsDir: tmpdir(),
+        cwd: tmpdir(),
+        settings: DEFAULT_SETTINGS,
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools,
+      safety: new SafetyEvaluator({
+        provider,
+        model: "safety",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+    });
+
+    assert.equal(await agent.runTurn("go"), "recovered");
+    const toolReply = agent
+      .getConversationMessages()
+      .find((m) => m.role === "tool");
+    assert.ok(toolReply);
+    assert.match(toolReply.content, /kaboom/);
+  });
 });

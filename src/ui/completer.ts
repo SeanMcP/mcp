@@ -1,6 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
-import type { SlashCommand, SlashCommandRegistry } from "../commands/index.ts";
+import type { SlashCommand, SlashCommandRegistry } from "../commands/registry.ts";
 
 const IGNORED_DIRS = new Set([
   ".git",

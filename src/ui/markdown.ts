@@ -1,30 +1,4 @@
-const ANSI = {
-  reset: "\x1b[0m",
-  boldOn: "\x1b[1m",
-  boldOff: "\x1b[22m",
-  dimOn: "\x1b[2m",
-  dimOff: "\x1b[22m",
-  italicOn: "\x1b[3m",
-  italicOff: "\x1b[23m",
-  underlineOn: "\x1b[4m",
-  underlineOff: "\x1b[24m",
-  strikeOn: "\x1b[9m",
-  strikeOff: "\x1b[29m",
-  fgReset: "\x1b[39m",
-  red: "\x1b[31m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  blue: "\x1b[34m",
-  magenta: "\x1b[35m",
-  cyan: "\x1b[36m",
-  gray: "\x1b[90m",
-};
-
-const ANSI_REGEX = /\x1b(?:\[[0-9;]*m|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
-
-export function stripAnsi(text: string): string {
-  return text.replace(ANSI_REGEX, "");
-}
+import { ANSI, stripAnsi } from "./ansi.ts";
 
 function wrapOsc8Link(text: string, url: string, color: boolean): string {
   if (!color || !url) return text;
@@ -125,7 +99,7 @@ export function renderInlineMarkdown(text: string, color = true): string {
           const styledLabel = wrapOsc8Link(
             wrapStyle(
               renderInlineMarkdown(rawLabel, color),
-              ANSI.underlineOn + ANSI.blue,
+              ANSI.underline + ANSI.blue,
               ANSI.fgReset + ANSI.underlineOff,
               color,
             ),
@@ -135,7 +109,7 @@ export function renderInlineMarkdown(text: string, color = true): string {
           if (rawLabel === url || !url) {
             out += styledLabel;
           } else {
-            out += `${styledLabel} ${wrapStyle(`(${wrapOsc8Link(url, url, color)})`, ANSI.dimOn, ANSI.dimOff, color)}`;
+            out += `${styledLabel} ${wrapStyle(`(${wrapOsc8Link(url, url, color)})`, ANSI.dim, ANSI.dimOff, color)}`;
           }
           i = urlEnd + 1;
           continue;
@@ -148,7 +122,7 @@ export function renderInlineMarkdown(text: string, color = true): string {
       const close = findClosingDelimiter(text, i + 2, "~~", true);
       if (close !== -1) {
         const inner = renderInlineMarkdown(text.slice(i + 2, close), color);
-        out += wrapStyle(inner, ANSI.strikeOn, ANSI.strikeOff, color);
+        out += wrapStyle(inner, ANSI.strike, ANSI.strikeOff, color);
         i = close + 2;
         continue;
       }
@@ -165,7 +139,7 @@ export function renderInlineMarkdown(text: string, color = true): string {
       const close = findClosingDelimiter(text, i + 2, delim, delim === "**");
       if (close !== -1) {
         const inner = renderInlineMarkdown(text.slice(i + 2, close), color);
-        out += wrapStyle(inner, ANSI.boldOn, ANSI.boldOff, color);
+        out += wrapStyle(inner, ANSI.bold, ANSI.boldOff, color);
         i = close + 2;
         continue;
       }
@@ -181,7 +155,7 @@ export function renderInlineMarkdown(text: string, color = true): string {
       const close = findClosingDelimiter(text, i + 1, ch, ch === "*");
       if (close !== -1) {
         const inner = renderInlineMarkdown(text.slice(i + 1, close), color);
-        out += wrapStyle(inner, ANSI.italicOn, ANSI.italicOff, color);
+        out += wrapStyle(inner, ANSI.italic, ANSI.italicOff, color);
         i = close + 1;
         continue;
       }
@@ -423,7 +397,7 @@ function renderTable(lines: string[], color: boolean): string[] {
     return Math.max(3, ...all.map((cell) => stripAnsi(cell).length));
   });
 
-  const dim = (s: string) => wrapStyle(s, ANSI.dimOn, ANSI.dimOff, color);
+  const dim = (s: string) => wrapStyle(s, ANSI.dim, ANSI.dimOff, color);
   const makeBorder = (left: string, mid: string, right: string) =>
     dim(`${left}${widths.map((w) => "─".repeat(w + 2)).join(mid)}${right}`);
 
@@ -431,7 +405,7 @@ function renderTable(lines: string[], color: boolean): string[] {
     const rendered = cells.map((cell, c) => {
       const aligned = padVisible(cell, widths[c], alignments[c] ?? "left");
       return isHeader
-        ? wrapStyle(aligned, ANSI.boldOn + ANSI.cyan, ANSI.fgReset + ANSI.boldOff, color)
+        ? wrapStyle(aligned, ANSI.bold + ANSI.cyan, ANSI.fgReset + ANSI.boldOff, color)
         : aligned;
     });
     const sep = dim("│");
@@ -536,12 +510,12 @@ export class StreamingMarkdownRenderer {
     const label = lang ? ` ${lang} ` : "";
     const barLen = Math.max(4, Math.min(this.columns, 40) - label.length - 3);
     const bar = `───${label}${"─".repeat(barLen)}`;
-    return wrapStyle(bar, ANSI.dimOn, ANSI.dimOff, this.color);
+    return wrapStyle(bar, ANSI.dim, ANSI.dimOff, this.color);
   }
 
   private renderFenceBottom(): string {
     const bar = "─".repeat(Math.min(this.columns, 40));
-    return wrapStyle(bar, ANSI.dimOn, ANSI.dimOff, this.color);
+    return wrapStyle(bar, ANSI.dim, ANSI.dimOff, this.color);
   }
 
   private flushPendingTable(): void {
@@ -635,7 +609,7 @@ export class StreamingMarkdownRenderer {
     // Horizontal rule
     if (/^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
       const rule = "─".repeat(Math.min(this.columns, 60));
-      return wrapStyle(rule, ANSI.dimOn, ANSI.dimOff, this.color);
+      return wrapStyle(rule, ANSI.dim, ANSI.dimOff, this.color);
     }
 
     // Headings (# .. ######)
@@ -646,7 +620,7 @@ export class StreamingMarkdownRenderer {
       if (level === 1) {
         return wrapStyle(
           content,
-          ANSI.boldOn + ANSI.cyan + ANSI.underlineOn,
+          ANSI.bold + ANSI.cyan + ANSI.underline,
           ANSI.underlineOff + ANSI.fgReset + ANSI.boldOff,
           this.color,
         );
@@ -654,14 +628,14 @@ export class StreamingMarkdownRenderer {
       if (level === 2) {
         return wrapStyle(
           content,
-          ANSI.boldOn + ANSI.cyan,
+          ANSI.bold + ANSI.cyan,
           ANSI.fgReset + ANSI.boldOff,
           this.color,
         );
       }
       return wrapStyle(
         content,
-        ANSI.boldOn + ANSI.magenta,
+        ANSI.bold + ANSI.magenta,
         ANSI.fgReset + ANSI.boldOff,
         this.color,
       );
@@ -671,10 +645,10 @@ export class StreamingMarkdownRenderer {
     const quoteMatch = line.match(/^\s{0,3}((?:>\s?)+)(.*)$/);
     if (quoteMatch) {
       const depth = (quoteMatch[1].match(/>/g) ?? []).length;
-      const bar = wrapStyle("│ ".repeat(depth), ANSI.dimOn, ANSI.dimOff, this.color);
+      const bar = wrapStyle("│ ".repeat(depth), ANSI.dim, ANSI.dimOff, this.color);
       const body = wrapStyle(
         renderInlineMarkdown(quoteMatch[2], this.color),
-        ANSI.italicOn + ANSI.dimOn,
+        ANSI.italic + ANSI.dim,
         ANSI.dimOff + ANSI.italicOff,
         this.color,
       );
@@ -688,7 +662,7 @@ export class StreamingMarkdownRenderer {
       const checked = taskMatch[2].toLowerCase() === "x";
       const box = checked
         ? wrapStyle("[✓]", ANSI.green, ANSI.fgReset, this.color)
-        : wrapStyle("[ ]", ANSI.dimOn, ANSI.dimOff, this.color);
+        : wrapStyle("[ ]", ANSI.dim, ANSI.dimOff, this.color);
       return `${indent}${box} ${renderInlineMarkdown(taskMatch[3], this.color)}`;
     }
 

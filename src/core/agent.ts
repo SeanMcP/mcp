@@ -502,7 +502,17 @@ export class Agent {
           }
         }
 
-        const result = await tool.execute(parsedArgs, toolCtx);
+        // A thrown error must still produce a tool reply, or the saved history
+        // has an unanswered tool call that the API rejects on the next turn.
+        let result: ToolResult;
+        try {
+          result = await tool.execute(parsedArgs, toolCtx);
+        } catch (err) {
+          result = {
+            output: `Error: Tool "${tc.name}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            isError: true,
+          };
+        }
         hooks.onToolEnd?.({ name: tc.name, summary, result });
         return {
           role: "tool",

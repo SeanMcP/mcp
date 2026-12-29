@@ -1,5 +1,6 @@
 import { readClipboardImage, tryLoadImageFromPastedPath } from "./clipboard.ts";
 import type { ImageAttachment } from "../providers/types.ts";
+import { ANSI, stripAnsi } from "./ansi.ts";
 
 export interface PromptSuggestion {
   label: string;
@@ -431,8 +432,72 @@ export class PromptBuffer {
   }
 }
 
-function stripAnsi(s: string): string {
-  return s.replace(/\x1b\[[0-9;]*m/g, "");
+function countDisplayRows(text: string, cols: number): number {
+  const lines = text.split("\n");
+  return lines.reduce(
+    (acc, line) =>
+      acc + Math.max(1, Math.ceil(Math.max(1, stripAnsi(line).length) / cols)),
+    0,
+  );
+}
+
+function formatPreviewLines(
+  suggestions: PromptSuggestion[],
+  selectedIdx: number,
+  cols: number,
+  useColor: boolean,
+): string[] {
+  if (suggestions.length === 0) return [];
+  const maxVisible = 8;
+  const total = suggestions.length;
+  const start = Math.max(
+    0,
+    Math.min(selectedIdx - Math.floor(maxVisible / 2), total - maxVisible),
+  );
+  const windowItems = suggestions.slice(start, start + maxVisible);
+  const maxLabelWidth = Math.min(
+    34,
+    Math.max(...windowItems.map((it) => it.label.length)),
+  );
+
+  const lines: string[] = [];
+  for (let i = 0; i < windowItems.length; i++) {
+    const item = windowItems[i];
+    const absIdx = start + i;
+    const isSelected = absIdx === selectedIdx;
+    const pointer = isSelected ? "›" : " ";
+    const paddedLabel = item.label.padEnd(maxLabelWidth);
+    const desc = item.description ? `  ${item.description}` : "";
+    let line = `${pointer} ${paddedLabel}${desc}`;
+    if (line.length > cols - 1) {
+      line = `${line.slice(0, Math.max(1, cols - 2))}…`;
+    }
+    if (useColor) {
+      const clippedDesc =
+        `${pointer} ${paddedLabel}${desc}`.length > cols - 1
+          ? line.slice(2 + paddedLabel.length)
+          : desc;
+      if (isSelected) {
+        lines.push(
+          `${ANSI.cyan}${pointer}${ANSI.reset} ${ANSI.bold}${ANSI.cyan}${paddedLabel}${ANSI.reset}${clippedDesc ? `${ANSI.dim}${clippedDesc}${ANSI.reset}` : ""}`,
+        );
+      } else {
+        lines.push(
+          `  ${ANSI.cyan}${paddedLabel}${ANSI.reset}${clippedDesc ? `${ANSI.dim}${clippedDesc}${ANSI.reset}` : ""}`,
+        );
+      }
+    } else {
+      lines.push(line);
+    }
+  }
+  if (total > maxVisible) {
+    let more = `  (${total} matching commands — ↑/↓ to select, Tab to complete)`;
+    if (more.length > cols - 1) {
+      more = `${more.slice(0, Math.max(1, cols - 2))}…`;
+    }
+    lines.push(useColor ? `${ANSI.dim}${more}${ANSI.reset}` : more);
+  }
+  return lines;
 }
 
 /**
@@ -478,15 +543,6 @@ export async function readInteractivePrompt(
 
   const promptVisibleLen = stripAnsi(options.prompt).length;
 
-  const countDisplayRows = (text: string, cols: number): number => {
-    const lines = text.split("\n");
-    return lines.reduce(
-      (acc, line) =>
-        acc + Math.max(1, Math.ceil(Math.max(1, stripAnsi(line).length) / cols)),
-      0,
-    );
-  };
-
   const computeSuggestions = async (): Promise<PromptSuggestionResult> => {
     if (!options.suggest) return { items: [], substring: "" };
     const before = buf.getTextBeforeCursor();
@@ -496,71 +552,13 @@ export async function readInteractivePrompt(
     return options.suggest(before);
   };
 
-  const formatPreviewLines = (
-    suggestions: PromptSuggestion[],
-    selectedIdx: number,
-    cols: number,
-  ): string[] => {
-    if (suggestions.length === 0) return [];
-    const maxVisible = 8;
-    const total = suggestions.length;
-    const start = Math.max(
-      0,
-      Math.min(selectedIdx - Math.floor(maxVisible / 2), total - maxVisible),
-    );
-    const windowItems = suggestions.slice(start, start + maxVisible);
-    const maxLabelWidth = Math.min(
-      34,
-      Math.max(...windowItems.map((it) => it.label.length)),
-    );
-
-    const lines: string[] = [];
-    for (let i = 0; i < windowItems.length; i++) {
-      const item = windowItems[i];
-      const absIdx = start + i;
-      const isSelected = absIdx === selectedIdx;
-      const pointer = isSelected ? "›" : " ";
-      const paddedLabel = item.label.padEnd(maxLabelWidth);
-      const desc = item.description ? `  ${item.description}` : "";
-      let line = `${pointer} ${paddedLabel}${desc}`;
-      if (line.length > cols - 1) {
-        line = `${line.slice(0, Math.max(1, cols - 2))}…`;
-      }
-      if (useColor) {
-        const clippedDesc =
-          `${pointer} ${paddedLabel}${desc}`.length > cols - 1
-            ? line.slice(2 + paddedLabel.length)
-            : desc;
-        if (isSelected) {
-          lines.push(
-            `\x1b[36m${pointer}\x1b[0m \x1b[1m\x1b[36m${paddedLabel}\x1b[0m${clippedDesc ? `\x1b[2m${clippedDesc}\x1b[0m` : ""}`,
-          );
-        } else {
-          lines.push(
-            `  \x1b[36m${paddedLabel}\x1b[0m${clippedDesc ? `\x1b[2m${clippedDesc}\x1b[0m` : ""}`,
-          );
-        }
-      } else {
-        lines.push(line);
-      }
-    }
-    if (total > maxVisible) {
-      let more = `  (${total} matching commands — ↑/↓ to select, Tab to complete)`;
-      if (more.length > cols - 1) {
-        more = `${more.slice(0, Math.max(1, cols - 2))}…`;
-      }
-      lines.push(useColor ? `\x1b[2m${more}\x1b[0m` : more);
-    }
-    return lines;
-  };
-
   const render = (opts: { clearPreviewOnly?: boolean; finalize?: boolean } = {}) => {
     const cols = Math.max(20, output.columns ?? 80);
     const { display, cursorOffset } = buf.getDisplayInfo();
     const showBorder = Boolean(options.border);
     const stroke = showBorder
       ? useColor
-        ? `\x1b[2m${"─".repeat(Math.max(1, cols - 1))}\x1b[0m`
+        ? `${ANSI.dim}${"─".repeat(Math.max(1, cols - 1))}${ANSI.reset}`
         : "─".repeat(Math.max(1, cols - 1))
       : "";
     const footerLine = (() => {
@@ -571,7 +569,7 @@ export async function readInteractivePrompt(
         const plain = stripAnsi(text);
         text = `${plain.slice(0, Math.max(1, cols - 2))}…`;
       }
-      return useColor ? `\x1b[2m${text}\x1b[0m` : text;
+      return useColor ? `${ANSI.dim}${text}${ANSI.reset}` : text;
     })();
 
     // Buffer the entire frame into a single write, wrapped in synchronized
@@ -592,7 +590,7 @@ export async function readInteractivePrompt(
     const styledDisplay = useColor
       ? display.replace(
           /\[(Pasted text #\d+: [^\]]+|Image #\d+: [^\]]+)\]/g,
-          "\x1b[36m[$1]\x1b[0m",
+          `${ANSI.cyan}[$1]${ANSI.reset}`,
         )
       : display;
 
@@ -634,7 +632,7 @@ export async function readInteractivePrompt(
       !opts.clearPreviewOnly &&
       !previewHidden &&
       activeSuggestions.items.length > 0
-        ? formatPreviewLines(activeSuggestions.items, selectedSuggestion, cols)
+        ? formatPreviewLines(activeSuggestions.items, selectedSuggestion, cols, useColor)
         : [];
 
     const belowLines: string[] = [];

@@ -1,6 +1,7 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { mcpHome } from "../config/paths.ts";
 
 export type MemoryScopeKind = "global" | "parent" | "current";
 
@@ -76,12 +77,8 @@ export class MemoryStore {
   readonly globalDir: string;
   readonly dirsRoot: string;
 
-  constructor(options: { mcpDir?: string; homeDir?: string } = {}) {
-    const base =
-      options.mcpDir ??
-      process.env.MCP_HOME ??
-      join(options.homeDir ?? homedir(), ".mcp");
-    this.memoriesDir = join(base, "memories");
+  constructor(options: { mcpDir?: string } = {}) {
+    this.memoriesDir = join(options.mcpDir ?? mcpHome(), "memories");
     this.globalDir = join(this.memoriesDir, "global");
     this.dirsRoot = join(this.memoriesDir, "dirs");
   }
