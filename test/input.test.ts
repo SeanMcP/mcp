@@ -360,4 +360,56 @@ describe("bracketed paste & image attachments", () => {
     const finalRender = chunks.join("");
     assert.ok(finalRender.includes(`${stroke}\n› hi\n${stroke}\n`));
   });
+
+  it("moves cursor by words with PromptBuffer.moveWordLeft and moveWordRight", () => {
+    const buf = new PromptBuffer();
+    buf.insertText("hello   world foo");
+    assert.equal(buf.moveWordLeft(), true);
+    assert.equal(buf.getTextBeforeCursor(), "hello   world ");
+    assert.equal(buf.moveWordLeft(), true);
+    assert.equal(buf.getTextBeforeCursor(), "hello   ");
+    assert.equal(buf.moveWordLeft(), true);
+    assert.equal(buf.getTextBeforeCursor(), "");
+    assert.equal(buf.moveWordLeft(), false);
+
+    assert.equal(buf.moveWordRight(), true);
+    assert.equal(buf.getTextBeforeCursor(), "hello   ");
+    assert.equal(buf.moveWordRight(), true);
+    assert.equal(buf.getTextBeforeCursor(), "hello   world ");
+    assert.equal(buf.moveWordRight(), true);
+    assert.equal(buf.getTextBeforeCursor(), "hello   world foo");
+    assert.equal(buf.moveWordRight(), false);
+  });
+
+  it("supports Option+Arrow word navigation sequences in readInteractivePrompt", async () => {
+    const sequences: Array<[string, string]> = [
+      ["\x1bb", "\x1bf"],
+      ["\x1b[1;3D", "\x1b[1;3C"],
+      ["\x1b[1;5D", "\x1b[1;5C"],
+      ["\x1b[1;9D", "\x1b[1;9C"],
+      ["\x1b\x1b[D", "\x1b\x1b[C"],
+    ];
+
+    for (const [leftSeq, rightSeq] of sequences) {
+      const input = new PassThrough();
+      const output = new PassThrough();
+      const promise = readInteractivePrompt({
+        prompt: "> ",
+        input,
+        output,
+        color: false,
+      });
+
+      input.write("one two three");
+      input.write(leftSeq);
+      input.write(leftSeq);
+      input.write("A ");
+      input.write(rightSeq);
+      input.write("B ");
+      input.write("\r");
+
+      const res = await promise;
+      assert.equal(res.text, "one A two B three");
+    }
+  });
 });

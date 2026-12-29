@@ -287,6 +287,42 @@ export class PromptBuffer {
     return true;
   }
 
+  moveWordLeft(): boolean {
+    if (this.cursor === 0) return false;
+    const toks = this.tokens();
+    let idx = this.cursor - 1;
+    if (toks[idx].kind !== "char") {
+      this.cursor = idx;
+      return true;
+    }
+    while (idx >= 0 && toks[idx].kind === "char" && /\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
+      idx--;
+    }
+    while (idx >= 0 && toks[idx].kind === "char" && !/\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
+      idx--;
+    }
+    this.cursor = idx + 1;
+    return true;
+  }
+
+  moveWordRight(): boolean {
+    const toks = this.tokens();
+    if (this.cursor >= toks.length) return false;
+    let idx = this.cursor;
+    if (toks[idx].kind !== "char") {
+      this.cursor = idx + 1;
+      return true;
+    }
+    while (idx < toks.length && toks[idx].kind === "char" && !/\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
+      idx++;
+    }
+    while (idx < toks.length && toks[idx].kind === "char" && /\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
+      idx++;
+    }
+    this.cursor = idx;
+    return true;
+  }
+
   moveHome(): void {
     this.cursor = 0;
   }
@@ -858,6 +894,28 @@ export async function readInteractivePrompt(
         return;
       }
 
+      // Word left / right (Option+Arrow, Ctrl+Arrow, Meta+b/f)
+      if (
+        seq === "\x1bb" ||
+        seq === "\x1b[1;3D" ||
+        seq === "\x1b[1;5D" ||
+        seq === "\x1b[1;9D" ||
+        seq === "\x1b\x1b[D"
+      ) {
+        if (buf.moveWordLeft()) await refreshAndRender();
+        return;
+      }
+      if (
+        seq === "\x1bf" ||
+        seq === "\x1b[1;3C" ||
+        seq === "\x1b[1;5C" ||
+        seq === "\x1b[1;9C" ||
+        seq === "\x1b\x1b[C"
+      ) {
+        if (buf.moveWordRight()) await refreshAndRender();
+        return;
+      }
+
       // Left / Right arrows
       if (seq === "\x1b[D") {
         if (buf.moveLeft()) await refreshAndRender();
@@ -948,6 +1006,12 @@ export async function readInteractivePrompt(
         if (combined[i] === "\x1b") {
           const rest = combined.slice(i);
           // Match CSI sequence \x1b[...<final> or SS3 \x1bO<char>
+          const altCsi = rest.match(/^\x1b\x1b\[[0-9;]*[A-Za-z~]/);
+          if (altCsi) {
+            tokens.push(altCsi[0]);
+            i += altCsi[0].length;
+            continue;
+          }
           const csi = rest.match(/^\x1b\[[0-9;]*[A-Za-z~]/);
           if (csi) {
             tokens.push(csi[0]);
@@ -960,13 +1024,25 @@ export async function readInteractivePrompt(
             i += ss3[0].length;
             continue;
           }
-          if (rest.length >= 2 && (rest[1] === "\r" || rest[1] === "\n" || rest[1] === "\x7f" || rest[1] === "\x08")) {
+          if (
+            rest.length >= 2 &&
+            (rest[1] === "\r" ||
+              rest[1] === "\n" ||
+              rest[1] === "\x7f" ||
+              rest[1] === "\x08" ||
+              rest[1] === "b" ||
+              rest[1] === "f")
+          ) {
             tokens.push(rest.slice(0, 2));
             i += 2;
             continue;
           }
           // Could be an incomplete escape sequence at the end of chunk
-          if (i === combined.length - 1 || /^\x1b\[[0-9;]*$/.test(rest)) {
+          if (
+            i === combined.length - 1 ||
+            /^\x1b\[[0-9;]*$/.test(rest) ||
+            /^\x1b\x1b(?:\[[0-9;]*)?$/.test(rest)
+          ) {
             keyEscapeBuf = rest;
             escTimer = setTimeout(() => {
               const lone = keyEscapeBuf;
