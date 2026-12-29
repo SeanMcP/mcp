@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import {
+  bashTool,
+  editTool,
+  globTool,
+  grepTool,
+  readTool,
+  shouldCheckSafety,
+  writeTool,
+} from "../src/tools/builtins.ts";
+
+describe("built-in tools", () => {
+  it("supports write, read, edit, glob, grep, and bash", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    const ctx = { cwd, skills: [] };
+    try {
+      const writeRes = await writeTool.execute(
+        { path: "src/hello.txt", content: "line one\nhello world\nline three" },
+        ctx,
+      );
+      assert.equal(writeRes.isError, undefined);
+
+      const readRes = await readTool.execute(
+        { path: "src/hello.txt", startLine: 2, endLine: 2 },
+        ctx,
+      );
+      assert.match(readRes.output, /2: hello world/);
+
+      const editRes = await editTool.execute(
+        { path: "src/hello.txt", target: "hello world", replacement: "hi mcp" },
+        ctx,
+      );
+      assert.equal(editRes.isError, undefined);
+
+      const globRes = await globTool.execute({ pattern: "src/**/*.txt" }, ctx);
+      assert.equal(globRes.output.trim(), "src/hello.txt");
+
+      const grepRes = await grepTool.execute({ pattern: "hi mcp" }, ctx);
+      assert.match(grepRes.output, /src\/hello\.txt:2: hi mcp/);
+
+      const bashRes = await bashTool.execute({ command: "echo ok" }, ctx);
+      assert.equal(bashRes.isError, false);
+      assert.match(bashRes.output, /ok/);
+
+      // Safety checks: bash always checked, write inside cwd not checked, write outside cwd checked
+      assert.equal(shouldCheckSafety(bashTool, { command: "ls" }, ctx), true);
+      assert.equal(
+        shouldCheckSafety(writeTool, { path: "src/hello.txt" }, ctx),
+        false,
+      );
+      assert.equal(
+        shouldCheckSafety(writeTool, { path: "/etc/hosts" }, ctx),
+        true,
+      );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+});

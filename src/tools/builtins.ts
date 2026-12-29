@@ -1,0 +1,581 @@
+import { spawn } from "node:child_process";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { getParentDirChoices, slugifyMemoryName } from "../core/memory.ts";
+import { computeUnifiedDiff } from "../ui/diff.ts";
+import { formatPath } from "../ui/path.ts";
+import type { Tool, ToolContext, ToolResult } from "./types.ts";
+
+const MAX_OUTPUT_CHARS = 30_000;
+const IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "build",
+  ".next",
+  ".turbo",
+  "coverage",
+]);
+
+function resolveWorkspacePath(cwd: string, inputPath: string): string {
+  return isAbsolute(inputPath) ? inputPath : resolve(cwd, inputPath);
+}
+
+function isOutsideWorkspace(cwd: string, targetPath: string): boolean {
+  const rel = relative(cwd, resolveWorkspacePath(cwd, targetPath));
+  return rel.startsWith("..") || isAbsolute(rel);
+}
+
+function truncateOutput(text: string, limit = MAX_OUTPUT_CHARS): string {
+  if (text.length <= limit) return text;
+  const half = Math.floor(limit / 2);
+  return `${text.slice(0, half)}\n\n... [truncated ${text.length - limit} chars] ...\n\n${text.slice(-half)}`;
+}
+
+function globToRegExp(pattern: string): RegExp {
+  let regex = "^";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        regex += ".*";
+        i += 2;
+        if (pattern[i] === "/") i += 1;
+      } else {
+        regex += "[^/]*";
+        i += 1;
+      }
+    } else if (ch === "?") {
+      regex += "[^/]";
+      i += 1;
+    } else if ("\\^$+?.()|[]{}".includes(ch)) {
+      regex += `\\${ch}`;
+      i += 1;
+    } else {
+      regex += ch;
+      i += 1;
+    }
+  }
+  regex += "$";
+  return new RegExp(regex);
+}
+
+async function walkFiles(
+  rootDir: string,
+  baseDir: string,
+  results: string[],
+  maxFiles = 5000,
+): Promise<void> {
+  if (results.length >= maxFiles) return;
+  let entries;
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (results.length >= maxFiles) return;
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      await walkFiles(resolve(rootDir, entry.name), baseDir, results, maxFiles);
+    } else if (entry.isFile()) {
+      results.push(relative(baseDir, resolve(rootDir, entry.name)));
+    }
+  }
+}
+
+export const readTool: Tool = {
+  name: "read",
+  source: "builtin",
+  description:
+    "Read a text file with line numbers. Supports optional startLine and endLine (1-indexed, inclusive).",
+  parameters: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: "File path (relative to cwd or absolute)." },
+      startLine: { type: "integer", description: "First line to read (1-indexed)." },
+      endLine: { type: "integer", description: "Last line to read (1-indexed, inclusive)." },
+    },
+    required: ["path"],
+  },
+  requiresSafetyCheck: false,
+  summarizeArgs: (args) => String(args.path ?? ""),
+  async execute(args, ctx): Promise<ToolResult> {
+    const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
+    try {
+      const content = await readFile(filePath, "utf8");
+      const lines = content.split("\n");
+      const start = Math.max(1, Number(args.startLine ?? 1));
+      const end = Math.min(
+        lines.length,
+        args.endLine !== undefined ? Number(args.endLine) : start + 499,
+      );
+      const slice = lines
+        .slice(start - 1, end)
+        .map((line, idx) => `${start + idx}: ${line}`)
+        .join("\n");
+      const header = `File: ${filePath} (lines ${start}-${end} of ${lines.length})\n`;
+      return { output: truncateOutput(header + slice) };
+    } catch (err) {
+      return {
+        output: `Error reading ${filePath}: ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+  },
+};
+
+export const writeTool: Tool = {
+  name: "write",
+  source: "builtin",
+  description:
+    "Create or overwrite a file with the given content. Parent directories are created automatically.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: "File path (relative to cwd or absolute)." },
+      content: { type: "string", description: "Full content to write to the file." },
+    },
+    required: ["path", "content"],
+  },
+  requiresSafetyCheck: (args, ctx) =>
+    isOutsideWorkspace(ctx.cwd, String(args.path ?? "")),
+  summarizeArgs: (args) => String(args.path ?? ""),
+  async previewDiff(args, ctx): Promise<string | undefined> {
+    const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
+    const content = String(args.content ?? "");
+    let before: string | null = null;
+    try {
+      before = await readFile(filePath, "utf8");
+    } catch {
+      before = null;
+    }
+    return computeUnifiedDiff(before, content) || undefined;
+  },
+  async execute(args, ctx): Promise<ToolResult> {
+    const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
+    const content = String(args.content ?? "");
+    try {
+      let before: string | null = null;
+      try {
+        before = await readFile(filePath, "utf8");
+      } catch {
+        before = null;
+      }
+      await mkdir(dirname(filePath), { recursive: true });
+      await writeFile(filePath, content, "utf8");
+      const diff = computeUnifiedDiff(before, content);
+      return {
+        output: `Wrote ${content.length} bytes to ${filePath}`,
+        ...(diff ? { diff } : {}),
+      };
+    } catch (err) {
+      return {
+        output: `Error writing ${filePath}: ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+  },
+};
+
+export const editTool: Tool = {
+  name: "edit",
+  source: "builtin",
+  description:
+    "Edit an existing file by replacing an exact target string with a replacement string.",
+  parameters: {
+    type: "object",
+    properties: {
+      path: { type: "string", description: "File path (relative to cwd or absolute)." },
+      target: { type: "string", description: "Exact existing text to replace." },
+      replacement: { type: "string", description: "Replacement text." },
+      replaceAll: {
+        type: "boolean",
+        description: "Replace all occurrences instead of requiring a unique match.",
+      },
+    },
+    required: ["path", "target", "replacement"],
+  },
+  requiresSafetyCheck: (args, ctx) =>
+    isOutsideWorkspace(ctx.cwd, String(args.path ?? "")),
+  summarizeArgs: (args) => String(args.path ?? ""),
+  async previewDiff(args, ctx): Promise<string | undefined> {
+    const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
+    const target = String(args.target ?? "");
+    const replacement = String(args.replacement ?? "");
+    const replaceAll = Boolean(args.replaceAll);
+    if (!target) return undefined;
+    try {
+      const content = await readFile(filePath, "utf8");
+      const occurrences = content.split(target).length - 1;
+      if (occurrences === 0 || (occurrences > 1 && !replaceAll)) {
+        return undefined;
+      }
+      const updated = replaceAll
+        ? content.split(target).join(replacement)
+        : content.replace(target, replacement);
+      return computeUnifiedDiff(content, updated) || undefined;
+    } catch {
+      return undefined;
+    }
+  },
+  async execute(args, ctx): Promise<ToolResult> {
+    const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
+    const target = String(args.target ?? "");
+    const replacement = String(args.replacement ?? "");
+    const replaceAll = Boolean(args.replaceAll);
+
+    if (!target) {
+      return { output: "Error: target string must not be empty.", isError: true };
+    }
+
+    try {
+      const content = await readFile(filePath, "utf8");
+      const occurrences = content.split(target).length - 1;
+      if (occurrences === 0) {
+        return {
+          output: `Error: target text not found in ${filePath}.`,
+          isError: true,
+        };
+      }
+      if (occurrences > 1 && !replaceAll) {
+        return {
+          output: `Error: target text matched ${occurrences} times in ${filePath}. Provide more surrounding context or set replaceAll: true.`,
+          isError: true,
+        };
+      }
+
+      const updated = replaceAll
+        ? content.split(target).join(replacement)
+        : content.replace(target, replacement);
+      await writeFile(filePath, updated, "utf8");
+      const diff = computeUnifiedDiff(content, updated);
+      return {
+        output: `Updated ${filePath} (${replaceAll ? occurrences : 1} replacement${occurrences === 1 ? "" : "s"}).`,
+        ...(diff ? { diff } : {}),
+      };
+    } catch (err) {
+      return {
+        output: `Error editing ${filePath}: ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+  },
+};
+
+export const bashTool: Tool = {
+  name: "bash",
+  source: "builtin",
+  description:
+    "Execute a shell command in the workspace directory. Returns exit code, stdout, and stderr.",
+  parameters: {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "Shell command to execute." },
+      timeoutMs: {
+        type: "integer",
+        description: "Optional timeout in milliseconds (default 60000).",
+      },
+    },
+    required: ["command"],
+  },
+  requiresSafetyCheck: true,
+  summarizeArgs: (args) => String(args.command ?? ""),
+  async execute(args, ctx): Promise<ToolResult> {
+    const command = String(args.command ?? "");
+    const timeoutMs = Math.max(1000, Number(args.timeoutMs ?? 60_000));
+
+    return new Promise((resolvePromise) => {
+      const child = spawn(command, {
+        cwd: ctx.cwd,
+        shell: true,
+        env: process.env,
+      });
+
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGTERM");
+      }, timeoutMs);
+
+      const onAbort = () => {
+        child.kill("SIGTERM");
+      };
+      ctx.signal?.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener("abort", onAbort);
+        resolvePromise({
+          output: `Failed to run command: ${err.message}`,
+          isError: true,
+        });
+      });
+
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        ctx.signal?.removeEventListener("abort", onAbort);
+        const parts: string[] = [];
+        if (timedOut) parts.push(`[timed out after ${timeoutMs}ms]`);
+        if (stdout.trim()) parts.push(stdout.trimEnd());
+        if (stderr.trim()) parts.push(`[stderr]\n${stderr.trimEnd()}`);
+        parts.push(`[exit code: ${code ?? -1}]`);
+        resolvePromise({
+          output: truncateOutput(parts.join("\n")),
+          isError: timedOut || (code !== null && code !== 0),
+        });
+      });
+    });
+  },
+};
+
+export const globTool: Tool = {
+  name: "glob",
+  source: "builtin",
+  description:
+    "Find files in the workspace matching a glob pattern (e.g. 'src/**/*.ts', '*.json').",
+  parameters: {
+    type: "object",
+    properties: {
+      pattern: { type: "string", description: "Glob pattern to match." },
+      dir: {
+        type: "string",
+        description: "Optional subdirectory to search (defaults to cwd).",
+      },
+    },
+    required: ["pattern"],
+  },
+  requiresSafetyCheck: false,
+  summarizeArgs: (args) => String(args.pattern ?? ""),
+  async execute(args, ctx): Promise<ToolResult> {
+    const pattern = String(args.pattern ?? "**/*");
+    const searchDir = args.dir
+      ? resolveWorkspacePath(ctx.cwd, String(args.dir))
+      : ctx.cwd;
+    const files: string[] = [];
+    await walkFiles(searchDir, searchDir, files);
+    const regex = globToRegExp(pattern);
+    const matches = files.filter((f) => regex.test(f)).sort();
+    if (matches.length === 0) {
+      return { output: `No files matched "${pattern}".` };
+    }
+    return { output: truncateOutput(matches.slice(0, 500).join("\n")) };
+  },
+};
+
+export const grepTool: Tool = {
+  name: "grep",
+  source: "builtin",
+  description:
+    "Search for a text or regular expression pattern across files in the workspace.",
+  parameters: {
+    type: "object",
+    properties: {
+      pattern: { type: "string", description: "Regex or text pattern to search for." },
+      dir: { type: "string", description: "Optional directory or file to search." },
+      caseSensitive: { type: "boolean", description: "Case-sensitive search (default false)." },
+    },
+    required: ["pattern"],
+  },
+  requiresSafetyCheck: false,
+  summarizeArgs: (args) => String(args.pattern ?? ""),
+  async execute(args, ctx): Promise<ToolResult> {
+    const rawPattern = String(args.pattern ?? "");
+    if (!rawPattern) {
+      return { output: "Error: pattern is required.", isError: true };
+    }
+    let regex: RegExp;
+    try {
+      regex = new RegExp(rawPattern, args.caseSensitive ? "" : "i");
+    } catch (err) {
+      return {
+        output: `Invalid regex "${rawPattern}": ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+
+    const target = args.dir
+      ? resolveWorkspacePath(ctx.cwd, String(args.dir))
+      : ctx.cwd;
+    const files: string[] = [];
+    try {
+      const targetStat = await stat(target);
+      if (targetStat.isFile()) {
+        files.push(relative(ctx.cwd, target));
+      } else {
+        await walkFiles(target, ctx.cwd, files);
+      }
+    } catch (err) {
+      return {
+        output: `Error accessing ${target}: ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+
+    const hits: string[] = [];
+    for (const relPath of files) {
+      if (hits.length >= 200) break;
+      const fullPath = resolve(ctx.cwd, relPath);
+      try {
+        const info = await stat(fullPath);
+        if (info.size > 512_000) continue; // skip large/binary files
+        const content = await readFile(fullPath, "utf8");
+        if (content.includes("\0")) continue;
+        const lines = content.split("\n");
+        for (let i = 0; i < lines.length; i++) {
+          if (regex.test(lines[i])) {
+            hits.push(`${relPath}:${i + 1}: ${lines[i].trim()}`);
+            if (hits.length >= 200) break;
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    if (hits.length === 0) {
+      return { output: `No matches for "${rawPattern}".` };
+    }
+    return { output: truncateOutput(hits.join("\n")) };
+  },
+};
+
+export const loadSkillTool: Tool = {
+  name: "load_skill",
+  source: "builtin",
+  description:
+    "Load the full instructions of an available skill by name (from ~/.agents/skills or .agents/skills).",
+  parameters: {
+    type: "object",
+    properties: {
+      name: { type: "string", description: "Skill name to load." },
+    },
+    required: ["name"],
+  },
+  requiresSafetyCheck: false,
+  summarizeArgs: (args) => String(args.name ?? ""),
+  async execute(args, ctx): Promise<ToolResult> {
+    const name = String(args.name ?? "");
+    const skill = ctx.skills.find((s) => s.name === name);
+    if (!skill) {
+      const available = ctx.skills.map((s) => s.name).join(", ") || "(none)";
+      return {
+        output: `Skill "${name}" not found. Available skills: ${available}`,
+        isError: true,
+      };
+    }
+    try {
+      const content = await readFile(skill.filePath, "utf8");
+      return { output: truncateOutput(content) };
+    } catch (err) {
+      return {
+        output: `Error reading skill "${name}": ${(err as Error).message}`,
+        isError: true,
+      };
+    }
+  },
+};
+
+export const saveMemoryTool: Tool = {
+  name: "save_memory",
+  source: "builtin",
+  description:
+    "Save a durable memory (user preference, project convention, or recurring fact) to a Markdown file under ~/.mcp/memories/. The user will be prompted to choose the scope (global, a parent directory, or the current directory) or skip.",
+  parameters: {
+    type: "object",
+    properties: {
+      name: {
+        type: "string",
+        description:
+          "Short topic name for the memory file (e.g. 'conventions', 'testing', 'deploy').",
+      },
+      content: {
+        type: "string",
+        description: "Concise Markdown content to save as the memory.",
+      },
+      reason: {
+        type: "string",
+        description: "Optional brief note on why this is worth remembering.",
+      },
+    },
+    required: ["name", "content"],
+  },
+  requiresSafetyCheck: false,
+  summarizeArgs: (args) => `${slugifyMemoryName(String(args.name ?? "memory"))}.md`,
+  async execute(args, ctx): Promise<ToolResult> {
+    if (!ctx.memoryStore) {
+      return { output: "Memory store is not configured.", isError: true };
+    }
+    const name = String(args.name ?? "").trim();
+    const content = String(args.content ?? "").trim();
+    const reason = args.reason ? String(args.reason).trim() : undefined;
+
+    if (!name || !content) {
+      return {
+        output: "Error: both 'name' and 'content' are required.",
+        isError: true,
+      };
+    }
+
+    if (!ctx.requestMemoryScope) {
+      return {
+        output: "Memory not saved (no interactive scope prompt available).",
+      };
+    }
+
+    const decision = await ctx.requestMemoryScope({
+      name: slugifyMemoryName(name),
+      content,
+      reason,
+      cwd: ctx.cwd,
+      parentDirs: getParentDirChoices(ctx.cwd),
+    });
+
+    if (decision.scope === "skip") {
+      return { output: "Memory not saved (skipped by user)." };
+    }
+
+    const saved = await ctx.memoryStore.save(decision, name, content);
+    const scopeLabel =
+      decision.scope === "global" ? "global" : formatPath(decision.dirPath);
+    return {
+      output: `Saved memory "${saved.fileName}" to ${scopeLabel} (${formatPath(saved.filePath)}).`,
+    };
+  },
+};
+
+export function createBuiltinTools(): Tool[] {
+  return [
+    readTool,
+    writeTool,
+    editTool,
+    bashTool,
+    globTool,
+    grepTool,
+    loadSkillTool,
+    saveMemoryTool,
+  ];
+}
+
+export function shouldCheckSafety(
+  tool: Tool,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): boolean {
+  if (typeof tool.requiresSafetyCheck === "function") {
+    return tool.requiresSafetyCheck(args, ctx);
+  }
+  return Boolean(tool.requiresSafetyCheck);
+}

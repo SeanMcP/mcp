@@ -1,0 +1,18 @@
+{
+  "name": "mcp",
+  "version": "0.1.0",
+  "description": "Simple, extendable terminal coding harness powered by OpenRouter and ~/.agents/",
+  "type": "module",
+  "packageManager": "pnpm@12.18.0",
+  "bin": {
+    "mcp": "./src/cli.ts"
+  },
+  "scripts": {
+    "preinstall": "npx only-allow pnpm",
+    "start": "node ./src/cli.ts",
+    "test": "node --test test/*.test.ts"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}

@@ -1,0 +1,512 @@
+import type { AgentsContext } from "../config/types.ts";
+import type {
+  ImageAttachment,
+  Message,
+  Provider,
+  ReasoningEffort,
+  Usage,
+} from "../providers/types.ts";
+import { shouldCheckSafety } from "../tools/builtins.ts";
+import type { ToolRegistry } from "../tools/registry.ts";
+import type {
+  MemoryProposal,
+  MemoryScopeDecision,
+  ToolContext,
+  ToolResult,
+} from "../tools/types.ts";
+import type { MemoryEntry, MemoryStore } from "./memory.ts";
+import { buildSystemPrompt } from "./prompt.ts";
+import type { ModelRouter, RouteDecision } from "./router.ts";
+import type { SafetyAssessment, SafetyEvaluator } from "./safety.ts";
+
+export type ApprovalDecision = "allow" | "deny" | "always";
+
+export interface SessionUsage {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cost: number;
+  lastPromptTokens: number;
+  requests: number;
+}
+
+export interface CompactionResult {
+  beforeMessages: number;
+  afterMessages: number;
+  beforeEstTokens: number;
+  afterEstTokens: number;
+  summary: string;
+}
+
+export interface AgentHooks {
+  onThinkingStart?: (info: { step: number }) => void;
+  onModelRouted?: (decision: RouteDecision) => void;
+  onTextDelta?: (delta: string) => void;
+  onReasoningDelta?: (delta: string) => void;
+  onToolStart?: (info: {
+    name: string;
+    summary: string;
+    args: Record<string, unknown>;
+  }) => void;
+  onSafetyAssessment?: (info: {
+    name: string;
+    summary: string;
+    assessment: SafetyAssessment;
+  }) => void;
+  onApprovalRequest?: (info: {
+    name: string;
+    summary: string;
+    args: Record<string, unknown>;
+    assessment: SafetyAssessment;
+    diff?: string;
+  }) => Promise<ApprovalDecision>;
+  onMemoryScopeRequest?: (
+    proposal: MemoryProposal,
+  ) => Promise<MemoryScopeDecision>;
+  onSubagentProgress?: (info: { role: string; message: string }) => void;
+  onToolEnd?: (info: {
+    name: string;
+    summary: string;
+    result: ToolResult;
+  }) => void;
+  onTurnComplete?: (info: { usage?: Usage }) => void;
+}
+
+export interface AgentOptions {
+  provider: Provider;
+  model: string;
+  context: AgentsContext;
+  tools: ToolRegistry;
+  safety: SafetyEvaluator;
+  router?: ModelRouter;
+  memoryStore?: MemoryStore;
+  reasoningEffort?: ReasoningEffort;
+  maxToolIterations?: number;
+}
+
+export function estimateMessageTokens(messages: readonly Message[]): number {
+  let chars = 0;
+  for (const m of messages) {
+    chars += m.content.length;
+    if (m.role === "assistant" && m.toolCalls) {
+      for (const tc of m.toolCalls) {
+        chars += tc.name.length + tc.arguments.length;
+      }
+    }
+    if (m.role === "user" && m.images) {
+      chars += m.images.length * 1000;
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+export class Agent {
+  provider: Provider;
+  model: string;
+  reasoningEffort?: ReasoningEffort;
+  readonly context: AgentsContext;
+  readonly tools: ToolRegistry;
+  readonly safety: SafetyEvaluator;
+  readonly router?: ModelRouter;
+  readonly memoryStore?: MemoryStore;
+  readonly maxToolIterations: number;
+
+  private messages: Message[];
+  private loadedMemories: MemoryEntry[] = [];
+  private sessionAutoApprove = false;
+  private usage: SessionUsage = {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    cost: 0,
+    lastPromptTokens: 0,
+    requests: 0,
+  };
+
+  constructor(options: AgentOptions) {
+    this.provider = options.provider;
+    this.model = options.model;
+    this.reasoningEffort = options.reasoningEffort;
+    this.context = options.context;
+    this.tools = options.tools;
+    this.safety = options.safety;
+    this.router = options.router;
+    this.memoryStore = options.memoryStore;
+    this.maxToolIterations =
+      options.maxToolIterations ?? options.context.settings.maxToolIterations;
+    this.messages = [
+      { role: "system", content: buildSystemPrompt(this.context) },
+    ];
+  }
+
+  getUsage(): SessionUsage {
+    return { ...this.usage };
+  }
+
+  addUsage(usage: Partial<SessionUsage>): void {
+    this.usage.promptTokens += usage.promptTokens ?? 0;
+    this.usage.completionTokens += usage.completionTokens ?? 0;
+    this.usage.totalTokens += usage.totalTokens ?? 0;
+    this.usage.cost += usage.cost ?? 0;
+    this.usage.requests += usage.requests ?? 0;
+  }
+
+  estimateContextTokens(): number {
+    return estimateMessageTokens(this.messages);
+  }
+
+  private recordUsage(usage?: Usage): void {
+    this.usage.requests += 1;
+    if (!usage) return;
+    if (typeof usage.promptTokens === "number") {
+      this.usage.promptTokens += usage.promptTokens;
+      this.usage.lastPromptTokens = usage.promptTokens;
+    }
+    if (typeof usage.completionTokens === "number") {
+      this.usage.completionTokens += usage.completionTokens;
+    }
+    if (typeof usage.totalTokens === "number") {
+      this.usage.totalTokens += usage.totalTokens;
+    } else if (
+      typeof usage.promptTokens === "number" ||
+      typeof usage.completionTokens === "number"
+    ) {
+      this.usage.totalTokens +=
+        (usage.promptTokens ?? 0) + (usage.completionTokens ?? 0);
+    }
+    if (typeof usage.cost === "number") {
+      this.usage.cost += usage.cost;
+    }
+  }
+
+  async compact(
+    focus?: string,
+    signal?: AbortSignal,
+  ): Promise<CompactionResult> {
+    const conversation = this.getConversationMessages();
+    const beforeEstTokens = this.estimateContextTokens();
+    if (conversation.length === 0) {
+      return {
+        beforeMessages: 0,
+        afterMessages: 0,
+        beforeEstTokens,
+        afterEstTokens: beforeEstTokens,
+        summary: "",
+      };
+    }
+
+    const transcript = conversation
+      .map((m) => {
+        if (m.role === "tool") {
+          const preview =
+            m.content.length > 600
+              ? `${m.content.slice(0, 600)}… [truncated]`
+              : m.content;
+          return `[tool:${m.name}] ${preview}`;
+        }
+        if (m.role === "assistant" && m.toolCalls?.length) {
+          const calls = m.toolCalls
+            .map((tc) => `${tc.name}(${tc.arguments.slice(0, 120)})`)
+            .join(", ");
+          return `Assistant: ${m.content}\n[tool calls: ${calls}]`;
+        }
+        return `${m.role === "user" ? "User" : "Assistant"}: ${m.content}`;
+      })
+      .join("\n\n");
+
+    const focusLine = focus?.trim()
+      ? `\nPay special attention to preserving details about: ${focus.trim()}`
+      : "";
+
+    const response = await this.provider.complete({
+      model: this.model,
+      temperature: 0,
+      signal,
+      messages: [
+        {
+          role: "system",
+          content:
+            "Summarize this coding session concisely so work can continue seamlessly. Preserve: user goals, key decisions, modified/relevant file paths, important error/test findings, and next steps. Be factual and compact." +
+            focusLine,
+        },
+        {
+          role: "user",
+          content: transcript,
+        },
+      ],
+    });
+
+    this.recordUsage(response.usage);
+    const summary = response.content.trim();
+
+    this.messages = [
+      {
+        role: "system",
+        content: buildSystemPrompt(this.context, this.loadedMemories),
+      },
+      {
+        role: "user",
+        content: `[Compacted conversation summary]\n\n${summary}`,
+      },
+      {
+        role: "assistant",
+        content: "Understood. I have the compacted context and am ready to continue.",
+      },
+    ];
+
+    return {
+      beforeMessages: conversation.length,
+      afterMessages: 2,
+      beforeEstTokens,
+      afterEstTokens: this.estimateContextTokens(),
+      summary,
+    };
+  }
+
+  private refreshSystemPrompt(): void {
+    const prompt = buildSystemPrompt(this.context, this.loadedMemories);
+    if (this.messages[0]?.role === "system") {
+      this.messages[0] = { role: "system", content: prompt };
+    } else {
+      this.messages.unshift({ role: "system", content: prompt });
+    }
+  }
+
+  setCwd(nextCwd: string): void {
+    this.context.cwd = nextCwd;
+    this.refreshSystemPrompt();
+  }
+
+  getLoadedMemories(): readonly MemoryEntry[] {
+    return this.loadedMemories;
+  }
+
+  loadMemories(memories: readonly MemoryEntry[]): void {
+    this.loadedMemories = [...memories];
+    this.refreshSystemPrompt();
+  }
+
+  clearMemories(): void {
+    this.loadedMemories = [];
+    this.refreshSystemPrompt();
+  }
+
+  getMessages(): readonly Message[] {
+    return this.messages;
+  }
+
+  getConversationMessages(): Message[] {
+    return this.messages.filter((m) => m.role !== "system");
+  }
+
+  loadMessages(messages: readonly Message[]): void {
+    this.messages = [
+      {
+        role: "system",
+        content: buildSystemPrompt(this.context, this.loadedMemories),
+      },
+      ...messages.filter((m) => m.role !== "system"),
+    ];
+  }
+
+  clear(): void {
+    this.router?.reset();
+    this.messages = [
+      {
+        role: "system",
+        content: buildSystemPrompt(this.context, this.loadedMemories),
+      },
+    ];
+  }
+
+  async runTurn(
+    userInput: string,
+    hooks: AgentHooks = {},
+    signal?: AbortSignal,
+    images?: ImageAttachment[],
+  ): Promise<string> {
+    if (this.router?.enabled) {
+      const decision = await this.router.route(userInput, {
+        signal,
+        conversationLength: this.getConversationMessages().length,
+      });
+      if (decision) {
+        if (decision.usage) this.recordUsage(decision.usage);
+        this.model = decision.model;
+        hooks.onModelRouted?.(decision);
+      }
+    }
+
+    this.messages.push({
+      role: "user",
+      content: userInput,
+      ...(images && images.length > 0 ? { images } : {}),
+    });
+
+    const toolSpecs = this.tools.toSpecs();
+    const toolCtx: ToolContext = {
+      cwd: this.context.cwd,
+      skills: this.context.skills,
+      memoryStore: this.memoryStore,
+      requestApproval: hooks.onApprovalRequest,
+      requestMemoryScope: hooks.onMemoryScopeRequest,
+      onSubagentProgress: hooks.onSubagentProgress,
+      signal,
+    };
+
+    let lastAssistantText = "";
+
+    for (let step = 0; step < this.maxToolIterations; step++) {
+      hooks.onThinkingStart?.({ step });
+      const streamCallbacks =
+        hooks.onTextDelta || hooks.onReasoningDelta
+          ? {
+              onTextDelta: hooks.onTextDelta,
+              onReasoningDelta: hooks.onReasoningDelta,
+            }
+          : undefined;
+      const response = await this.provider.complete(
+        {
+          model: this.model,
+          messages: this.messages,
+          tools: toolSpecs,
+          reasoningEffort: this.reasoningEffort,
+          signal,
+        },
+        streamCallbacks,
+      );
+
+      this.recordUsage(response.usage);
+      lastAssistantText = response.content;
+      this.messages.push({
+        role: "assistant",
+        content: response.content,
+        ...(response.toolCalls.length > 0
+          ? { toolCalls: response.toolCalls }
+          : {}),
+      });
+
+      hooks.onTurnComplete?.({ usage: response.usage });
+
+      if (response.toolCalls.length === 0) {
+        return lastAssistantText;
+      }
+
+      const executeSingleToolCall = async (
+        tc: (typeof response.toolCalls)[number],
+      ): Promise<Message> => {
+        const tool = this.tools.get(tc.name);
+        if (!tool) {
+          return {
+            role: "tool",
+            toolCallId: tc.id,
+            name: tc.name,
+            content: `Error: Unknown tool "${tc.name}".`,
+          };
+        }
+
+        let parsedArgs: Record<string, unknown>;
+        try {
+          parsedArgs = tc.arguments
+            ? (JSON.parse(tc.arguments) as Record<string, unknown>)
+            : {};
+        } catch (err) {
+          return {
+            role: "tool",
+            toolCallId: tc.id,
+            name: tc.name,
+            content: `Error: Invalid JSON arguments for "${tc.name}": ${(err as Error).message}`,
+          };
+        }
+
+        const summary =
+          tool.summarizeArgs?.(parsedArgs) ??
+          JSON.stringify(parsedArgs).slice(0, 100);
+
+        hooks.onToolStart?.({ name: tc.name, summary, args: parsedArgs });
+
+        if (!this.sessionAutoApprove && shouldCheckSafety(tool, parsedArgs, toolCtx)) {
+          const assessment = await this.safety.evaluate({
+            toolName: tc.name,
+            args: parsedArgs,
+            cwd: this.context.cwd,
+            userPrompt: userInput,
+            agentsDir: this.context.agentsDir,
+            signal,
+          });
+          hooks.onSafetyAssessment?.({ name: tc.name, summary, assessment });
+
+          if (assessment.action === "ask") {
+            const diff = await tool.previewDiff?.(parsedArgs, toolCtx).catch(() => undefined);
+            const decision = hooks.onApprovalRequest
+              ? await hooks.onApprovalRequest({
+                  name: tc.name,
+                  summary,
+                  args: parsedArgs,
+                  assessment,
+                  ...(diff ? { diff } : {}),
+                })
+              : "deny";
+
+            if (decision === "always") {
+              this.sessionAutoApprove = true;
+            } else if (decision === "deny") {
+              const denied: ToolResult = {
+                output: "Action denied by user.",
+                isError: true,
+              };
+              hooks.onToolEnd?.({ name: tc.name, summary, result: denied });
+              return {
+                role: "tool",
+                toolCallId: tc.id,
+                name: tc.name,
+                content: denied.output,
+              };
+            }
+          }
+        }
+
+        const result = await tool.execute(parsedArgs, toolCtx);
+        hooks.onToolEnd?.({ name: tc.name, summary, result });
+        return {
+          role: "tool",
+          toolCallId: tc.id,
+          name: tc.name,
+          content: result.output,
+        };
+      };
+
+      const canRunInParallel =
+        response.toolCalls.length > 1 &&
+        response.toolCalls.every((tc) => {
+          const tool = this.tools.get(tc.name);
+          if (!tool?.allowParallel) return false;
+          try {
+            const parsed = tc.arguments
+              ? (JSON.parse(tc.arguments) as Record<string, unknown>)
+              : {};
+            if (shouldCheckSafety(tool, parsed, toolCtx)) return false;
+            return typeof tool.allowParallel === "function"
+              ? tool.allowParallel(parsed)
+              : Boolean(tool.allowParallel);
+          } catch {
+            return false;
+          }
+        });
+
+      if (canRunInParallel) {
+        const toolMessages = await Promise.all(
+          response.toolCalls.map((tc) => executeSingleToolCall(tc)),
+        );
+        this.messages.push(...toolMessages);
+      } else {
+        for (const tc of response.toolCalls) {
+          const toolMessage = await executeSingleToolCall(tc);
+          this.messages.push(toolMessage);
+        }
+      }
+    }
+
+    return lastAssistantText;
+  }
+}

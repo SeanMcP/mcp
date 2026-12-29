@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
+import { Agent } from "../src/core/agent.ts";
+import { SafetyEvaluator } from "../src/core/safety.ts";
+import { parseOpenAISseStream } from "../src/providers/openrouter.ts";
+import type {
+  CompletionRequest,
+  CompletionResponse,
+  Provider,
+  StreamCallbacks,
+} from "../src/providers/types.ts";
+import { createBuiltinTools } from "../src/tools/builtins.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
+import { ThinkingSpinner } from "../src/ui/spinner.ts";
+
+function streamFromChunks(chunks: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(encoder.encode(c));
+      controller.close();
+    },
+  });
+}
+
+describe("SSE stream parser & agent loop", () => {
+  it("parses streamed text and tool call deltas", async () => {
+    const sse = streamFromChunks([
+      `data: {"choices":[{"delta":{"content":"Let me check. "}}]}\n\n`,
+      `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{\\"comm"}}]}}]}\n\n`,
+      `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\\":\\"ls\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n`,
+      `data: [DONE]\n\n`,
+    ]);
+
+    let streamed = "";
+    const res = await parseOpenAISseStream(sse, {
+      onTextDelta: (d) => {
+        streamed += d;
+      },
+    });
+
+    assert.equal(streamed, "Let me check. ");
+    assert.equal(res.content, "Let me check. ");
+    assert.equal(res.toolCalls.length, 1);
+    assert.equal(res.toolCalls[0].name, "bash");
+    assert.equal(res.toolCalls[0].arguments, '{"command":"ls"}');
+  });
+
+  it("gates risky bash commands with safety model and user approval", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
+    try {
+      let agentTurn = 0;
+      const provider: Provider = {
+        name: "mock",
+        async complete(
+          req: CompletionRequest,
+          cb?: StreamCallbacks,
+        ): Promise<CompletionResponse> {
+          // Safety model call
+          if (req.model === "safety-model") {
+            return {
+              content:
+                '{"risk":"risky","confidence":0.9,"reason":"Mock risky command."}',
+              toolCalls: [],
+            };
+          }
+          agentTurn++;
+          if (agentTurn === 1) {
+            return {
+              content: "",
+              toolCalls: [
+                {
+                  id: "tc_1",
+                  name: "bash",
+                  arguments: JSON.stringify({ command: "echo dangerous" }),
+                },
+              ],
+            };
+          }
+          cb?.onTextDelta?.("Understood, skipped.");
+          return { content: "Understood, skipped.", toolCalls: [] };
+        },
+      };
+
+      const tools = new ToolRegistry();
+      tools.registerAll(createBuiltinTools());
+
+      const safety = new SafetyEvaluator({
+        provider,
+        model: "safety-model",
+        confidenceThreshold: 0.85,
+        enabled: true,
+      });
+
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools,
+        safety,
+      });
+
+      let approvalAsked = false;
+      let thinkingSteps: number[] = [];
+      const reply = await agent.runTurn("run it", {
+        onThinkingStart({ step }) {
+          thinkingSteps.push(step);
+        },
+        async onApprovalRequest() {
+          approvalAsked = true;
+          return "deny";
+        },
+      });
+
+      assert.deepEqual(thinkingSteps, [0, 1]);
+      assert.equal(approvalAsked, true);
+      assert.equal(reply, "Understood, skipped.");
+      const toolMsg = agent
+        .getMessages()
+        .find((m) => m.role === "tool" && m.toolCallId === "tc_1");
+      assert.ok(toolMsg && toolMsg.role === "tool");
+      assert.match(toolMsg.content, /denied by user/i);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("renders and clears ThinkingSpinner cleanly on TTY and stays silent on non-TTY", async () => {
+    const ttyWrites: string[] = [];
+    const spinner = new ThinkingSpinner({
+      write: (text) => ttyWrites.push(text),
+      isTTY: true,
+      color: false,
+      intervalMs: 15,
+    });
+    spinner.start("Thinking...");
+    assert.equal(spinner.isActive(), true);
+    await new Promise((r) => setTimeout(r, 35));
+    spinner.stop();
+    assert.equal(spinner.isActive(), false);
+    assert.ok(ttyWrites.some((w) => w.includes("Thinking...")));
+    assert.equal(ttyWrites[ttyWrites.length - 1], "\r\x1b[2K");
+
+    const nonTtyWrites: string[] = [];
+    const quiet = new ThinkingSpinner({
+      write: (text) => nonTtyWrites.push(text),
+      isTTY: false,
+    });
+    quiet.start("Thinking...");
+    quiet.stop();
+    assert.deepEqual(nonTtyWrites, []);
+  });
+});
