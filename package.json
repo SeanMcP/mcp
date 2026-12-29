@@ -10,9 +10,14 @@
   "scripts": {
     "preinstall": "npx only-allow pnpm",
     "start": "node ./src/cli.ts",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc"
   },
   "engines": {
     "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2"
   }
 }

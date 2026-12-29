@@ -62,7 +62,7 @@ describe("MCP client (stdio + HTTP)", () => {
         ["mcp__demo__echo", "mcp__demo__ping"],
       );
 
-      const res = await tools[0].execute({ text: "hello" }, { cwd: process.cwd() });
+      const res = await tools[0].execute({ text: "hello" }, { cwd: process.cwd(), skills: [] });
       assert.equal(res.isError, false);
       assert.equal(res.output, "echo:hello");
     } finally {
@@ -208,16 +208,16 @@ describe("MCP client (stdio + HTTP)", () => {
       ],
     );
 
-    const res = await tools[0].execute({ who: "sean" }, { cwd: process.cwd() });
+    const res = await tools[0].execute({ who: "sean" }, { cwd: process.cwd(), skills: [] });
     assert.equal(res.isError, false);
     assert.equal(res.output, "hi sean");
 
-    const listed = await tools[1].execute({}, { cwd: process.cwd() });
+    const listed = await tools[1].execute({}, { cwd: process.cwd(), skills: [] });
     assert.match(listed.output, /doc:\/\/readme/);
 
     const read = await tools[2].execute(
       { uri: "doc://readme" },
-      { cwd: process.cwd() },
+      { cwd: process.cwd(), skills: [] },
     );
     assert.equal(read.output, "# Hello MCP");
 
