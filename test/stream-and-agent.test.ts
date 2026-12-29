@@ -225,6 +225,7 @@ describe("SSE stream parser & agent loop", () => {
         safety: new SafetyEvaluator({
           provider,
           model: "safety",
+          confidenceThreshold: 0.8,
           enabled: false,
         }),
       });

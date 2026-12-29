@@ -166,10 +166,15 @@ test("/route setup, set, and model verify selected models against provider.listM
         customToolPaths: [],
       },
       tools: new ToolRegistry(),
-      safety: new SafetyEvaluator({ provider, model: "s", enabled: false }),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "s",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
       router,
     });
-    const sessionStore = new SessionStore({ sessionsDir: join(dir, "sessions") });
+    const sessionStore = new SessionStore({ mcpDir: dir });
     let session = sessionStore.create({
       cwd: dir,
       provider: "openrouter",

@@ -110,6 +110,15 @@ export interface CompleterOptions {
 
 const ROUTING_TIER_NAMES = ["fast", "balanced", "heavy"];
 
+async function resolveModels(options: CompleterOptions): Promise<string[]> {
+  if (!options.getModels) return [];
+  try {
+    return await options.getModels();
+  } catch {
+    return [];
+  }
+}
+
 async function getDynamicSlashCompletions(
   line: string,
   options: CompleterOptions,
@@ -139,7 +148,7 @@ async function getDynamicSlashCompletions(
       return { items, substring: current };
     }
     if (argCount === 3 && options.getModels) {
-      const models = await options.getModels().catch(() => []);
+      const models = await resolveModels(options);
       const prefix = current.toLowerCase();
       const items = models
         .filter((m) => m.toLowerCase().startsWith(prefix))
@@ -150,7 +159,7 @@ async function getDynamicSlashCompletions(
 
   // /route model <model-id>
   if (cmd === "route" && tokens[1]?.toLowerCase() === "model" && argCount === 2 && options.getModels) {
-    const models = await options.getModels().catch(() => []);
+    const models = await resolveModels(options);
     const prefix = current.toLowerCase();
     const items = models
       .filter((m) => m.toLowerCase().startsWith(prefix))
@@ -160,7 +169,7 @@ async function getDynamicSlashCompletions(
 
   // /route setup <provider>
   if (cmd === "route" && tokens[1]?.toLowerCase() === "setup" && argCount === 2 && options.getModels) {
-    const models = await options.getModels().catch(() => []);
+    const models = await resolveModels(options);
     const providers = [
       ...new Set(
         models
@@ -177,7 +186,7 @@ async function getDynamicSlashCompletions(
 
   // /model <model-id> (when not matching a subcommand prefix or when containing "/")
   if ((cmd === "model" || cmd === "m") && argCount === 1 && options.getModels) {
-    const models = await options.getModels().catch(() => []);
+    const models = await resolveModels(options);
     const prefix = current.toLowerCase();
     const items = models
       .filter((m) => m.toLowerCase().startsWith(prefix))
