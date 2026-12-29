@@ -1,6 +1,5 @@
 import { readClipboardImage, tryLoadImageFromPastedPath } from "./clipboard.ts";
 import type { ImageAttachment } from "../providers/types.ts";
-import type { EventEmitter } from "node:events";
 
 export interface PromptSuggestion {
   label: string;
@@ -413,7 +412,7 @@ export async function readInteractivePrompt(
   options: ReadPromptOptions,
 ): Promise<PromptResult> {
   const input: NonNullable<ReadPromptOptions["input"]> = options.input ?? process.stdin;
-  const output = options.output ?? process.stdout;
+  const output: NonNullable<ReadPromptOptions["output"]> = options.output ?? process.stdout;
   const clipboardReader = options.clipboardImageReader ?? readClipboardImage;
   const imagePathLoader = options.imagePathLoader ?? tryLoadImageFromPastedPath;
   const history = options.history ?? [];
@@ -671,7 +670,7 @@ export async function readInteractivePrompt(
       }
       input.off("data", onData);
       input.off("end", onEnd);
-      (output as unknown as EventEmitter).off?.("resize", onResize);
+      output.off("resize", onResize);
       if (input.isTTY) {
         output.write(BRACKETED_PASTE_OFF);
         if (!wasRaw) {
@@ -1065,7 +1064,7 @@ export async function readInteractivePrompt(
     render();
     input.on("data", onData);
     input.on("end", onEnd);
-    (output as unknown as EventEmitter).on?.("resize", onResize);
+    output.on("resize", onResize);
   });
 }
 
