@@ -113,7 +113,7 @@ Sessions (~/.mcp/sessions/):
   Starting \`mcp\` interactively offers to resume one of the 5 most recent sessions or start new.
 
 Memory (~/.mcp/memories/):
-  Mapped per directory (with subdirectory inheritance). Run /memory in a session to load them.
+  Mapped per directory (with subdirectory inheritance). Loaded at session start.
 
 Configuration (~/.agents/):
   ~/.agents/settings.json     Default provider, model, safetyModel, safetyConfidenceThreshold
@@ -280,23 +280,16 @@ async function main(): Promise<void> {
       });
     } else {
       const commands = createDefaultCommandRegistry(context.skills);
-      let reloadSessionId: string | null = null;
-      await runInteractive(
-        agent,
+      const reloadSessionId = await runInteractive(agent, {
         commands,
-        mcpClients.length,
         sessionStore,
         session,
         resumed,
-        {
-          raw: args.raw,
-          getMcpStatuses: () => mcpStatuses,
-          reloadMcp,
-          onReload: (sessionId) => {
-            reloadSessionId = sessionId;
-          },
-        },
-      );
+        mcpServerCount: mcpClients.length,
+        raw: args.raw,
+        getMcpStatuses: () => mcpStatuses,
+        reloadMcp,
+      });
 
       if (reloadSessionId) {
         cleanup();

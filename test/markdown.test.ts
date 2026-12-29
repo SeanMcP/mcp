@@ -4,8 +4,8 @@ import {
   renderInlineMarkdown,
   renderMarkdown,
   StreamingMarkdownRenderer,
-  stripAnsi,
 } from "../src/ui/markdown.ts";
+import { stripAnsi } from "../src/ui/ansi.ts";
 
 describe("streaming markdown renderer", () => {
   it("renders inline bold, italic, strikethrough, code, and links", () => {

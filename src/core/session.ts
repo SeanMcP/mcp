@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import { mcpHome } from "../config/paths.ts";
 import type { Message } from "../providers/types.ts";
 
 export interface SessionData {
@@ -82,12 +82,8 @@ export function formatSessionLine(
 export class SessionStore {
   readonly sessionsDir: string;
 
-  constructor(options: { mcpDir?: string; homeDir?: string } = {}) {
-    const base =
-      options.mcpDir ??
-      process.env.MCP_HOME ??
-      join(options.homeDir ?? homedir(), ".mcp");
-    this.sessionsDir = join(base, "sessions");
+  constructor(options: { mcpDir?: string } = {}) {
+    this.sessionsDir = join(options.mcpDir ?? mcpHome(), "sessions");
   }
 
   private filePath(id: string): string {

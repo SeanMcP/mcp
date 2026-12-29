@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { mcpHome } from "../config/paths.ts";
 import type { Provider } from "../providers/types.ts";
 
 export interface SafetyAssessment {
@@ -25,7 +26,6 @@ export interface SafetyEvaluateInput {
   userPrompts?: readonly string[];
   agentsDir?: string;
   mcpDir?: string;
-  homeDir?: string;
   signal?: AbortSignal;
 }
 
@@ -268,9 +268,8 @@ export class SafetyEvaluator {
       if (fast) return fast;
     }
 
-    const home = input.homeDir ?? homedir();
-    const mcpDir = input.mcpDir ?? process.env.MCP_HOME ?? join(home, ".mcp");
-    const agentsDir = input.agentsDir ?? join(home, ".agents");
+    const mcpDir = input.mcpDir ?? mcpHome();
+    const agentsDir = input.agentsDir ?? join(homedir(), ".agents");
 
     const promptSections = [
       `Workspace cwd: ${input.cwd}`,

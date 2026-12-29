@@ -1,6 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { mcpHome } from "../config/paths.ts";
 import type { Provider, Usage } from "../providers/types.ts";
 
 export type RoutingTier = "fast" | "balanced" | "heavy";
@@ -41,18 +41,13 @@ export interface RouteDecision {
 }
 
 export interface RoutingStoreOptions {
-  homeDir?: string;
   mcpDir?: string;
 }
 
 export function resolveRoutingConfigPath(
   options: RoutingStoreOptions = {},
 ): string {
-  const mcpDir =
-    options.mcpDir ??
-    process.env.MCP_HOME ??
-    join(options.homeDir ?? homedir(), ".mcp");
-  return join(mcpDir, "routing.json");
+  return join(options.mcpDir ?? mcpHome(), "routing.json");
 }
 
 function normalizeProviderKey(name: string): string {
@@ -109,11 +104,7 @@ export async function saveRoutingConfig(
   options: RoutingStoreOptions = {},
 ): Promise<string> {
   const filePath = resolveRoutingConfigPath(options);
-  const mcpDir =
-    options.mcpDir ??
-    process.env.MCP_HOME ??
-    join(options.homeDir ?? homedir(), ".mcp");
-  await mkdir(mcpDir, { recursive: true });
+  await mkdir(dirname(filePath), { recursive: true });
   await writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return filePath;
 }

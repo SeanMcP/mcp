@@ -58,13 +58,13 @@ Memories are stored as topic-named Markdown files under `~/.mcp/memories/`:
 
 When the agent notices a durable preference or project convention, it calls `save_memory` and prompts you where to save it: **current directory**, a **parent directory**, **global**, or **skip**.
 
-Memories are not loaded automatically — run `/memory` in any conversation to load all inherited memories (or `/memory list` to inspect, `/memory clear` to unload).
+Inherited memories load when a session starts. Use `/memory list` to inspect them, `/memory clear` to unload them, or `/private` to start a session without them.
 
 ## Architecture & Extending
 
 - `src/providers/` — Implement `Provider` and register in `ProviderRegistry`.
 - `src/tools/` — Implement `Tool` and register in `ToolRegistry` (or drop a `.ts` file into `~/.agents/tools/`).
-- `src/commands/` — Register slash commands in `SlashCommandRegistry`.
+- `src/commands/` — Slash commands, grouped by topic. Add a command to the list in `commands/index.ts`.
 - `src/core/session.ts` — Session persistence (`~/.mcp/sessions/`).
 - `src/core/memory.ts` — Directory-mapped memory store with inheritance (`~/.mcp/memories/`).
 - `src/core/subagent.ts` — Isolated child `Agent` delegation (`readonly` parallel fan-out or `full` mode).

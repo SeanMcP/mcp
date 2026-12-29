@@ -1,4 +1,5 @@
 import type { ThinkingDisplayMode } from "../config/types.ts";
+import { ANSI } from "./ansi.ts";
 
 export interface ThinkingDisplayOptions {
   write: (text: string) => void;
@@ -9,10 +10,6 @@ export interface ThinkingDisplayOptions {
   tailLines?: number;
   now?: () => number;
 }
-
-const ANSI_DIM = "\x1b[2m";
-const ANSI_CYAN = "\x1b[36m";
-const ANSI_RESET = "\x1b[0m";
 
 function truncate(text: string, maxLen: number): string {
   if (maxLen <= 1) return text.slice(0, Math.max(0, maxLen));
@@ -113,7 +110,7 @@ export class ThinkingDisplay {
 
     const secs = (elapsedMs / 1000).toFixed(1);
     const summary = `⋯ thought for ${secs}s (${words} ${words === 1 ? "word" : "words"})`;
-    const styled = this.color ? `${ANSI_DIM}${summary}${ANSI_RESET}` : summary;
+    const styled = this.color ? `${ANSI.dim}${summary}${ANSI.reset}` : summary;
     this.write(`${styled}\n`);
   }
 
@@ -130,7 +127,7 @@ export class ThinkingDisplay {
     const prefix = "⋯ thinking: ";
     const avail = Math.max(10, this.columns - prefix.length - 1);
     const line = `${prefix}${truncate(snippet, avail)}`;
-    const styled = this.color ? `${ANSI_DIM}${line}${ANSI_RESET}` : line;
+    const styled = this.color ? `${ANSI.dim}${line}${ANSI.reset}` : line;
     this.write(`\r\x1b[2K${styled}`);
     this.renderedLines = 1;
   }
@@ -142,10 +139,10 @@ export class ThinkingDisplay {
     if (lines.length === 0) return;
 
     const header = this.color
-      ? `${ANSI_CYAN}⋯${ANSI_RESET} ${ANSI_DIM}thinking${ANSI_RESET}`
+      ? `${ANSI.cyan}⋯${ANSI.reset} ${ANSI.dim}thinking${ANSI.reset}`
       : "⋯ thinking";
     const body = lines.map((l) =>
-      this.color ? `${ANSI_DIM}│ ${l}${ANSI_RESET}` : `│ ${l}`,
+      this.color ? `${ANSI.dim}│ ${l}${ANSI.reset}` : `│ ${l}`,
     );
     const all = [header, ...body];
     this.write(all.join("\n"));

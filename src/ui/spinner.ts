@@ -1,3 +1,5 @@
+import { ANSI } from "./ansi.ts";
+
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 export interface SpinnerOptions {
@@ -66,7 +68,7 @@ export class ThinkingSpinner {
   private draw(): void {
     const frame = SPINNER_FRAMES[this.frameIdx];
     const text = this.color
-      ? `\r\x1b[2K\x1b[36m${frame}\x1b[0m \x1b[2m${this.label}\x1b[0m`
+      ? `\r\x1b[2K${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${this.label}${ANSI.reset}`
       : `\r\x1b[2K${frame} ${this.label}`;
     this.write(text);
   }
