@@ -82,6 +82,12 @@ export interface AgentOptions {
   memoryStore?: MemoryStore;
   reasoningEffort?: ReasoningEffort;
   maxToolIterations?: number;
+  /**
+   * Optional override providing the root human user prompts (e.g. when this
+   * Agent is a subagent and its own `userInput` is a delegated task prompt
+   * rather than direct terminal input from the user).
+   */
+  getDirectUserPrompts?: () => readonly string[];
 }
 
 export function estimateMessageTokens(messages: readonly Message[]): number {
@@ -110,6 +116,7 @@ export class Agent {
   readonly router?: ModelRouter;
   readonly memoryStore?: MemoryStore;
   readonly maxToolIterations: number;
+  private readonly getDirectUserPromptsOverride?: () => readonly string[];
 
   private messages: Message[];
   private loadedMemories: MemoryEntry[] = [];
@@ -134,6 +141,7 @@ export class Agent {
     this.memoryStore = options.memoryStore;
     this.maxToolIterations =
       options.maxToolIterations ?? options.context.settings.maxToolIterations;
+    this.getDirectUserPromptsOverride = options.getDirectUserPrompts;
     this.messages = [
       { role: "system", content: buildSystemPrompt(this.context) },
     ];
@@ -299,6 +307,25 @@ export class Agent {
     return this.messages.filter((m) => m.role !== "system");
   }
 
+  /**
+   * Returns up to the most recent `limit` genuine direct user messages from
+   * this session (delegating to the parent agent when running as a subagent,
+   * and skipping synthetic compaction summary messages).
+   */
+  getRecentDirectUserPrompts(limit = 3): string[] {
+    if (this.getDirectUserPromptsOverride) {
+      return [...this.getDirectUserPromptsOverride()].slice(-limit);
+    }
+    return this.messages
+      .filter(
+        (m) =>
+          m.role === "user" &&
+          !m.content.startsWith("[Compacted conversation summary]"),
+      )
+      .map((m) => m.content)
+      .slice(-limit);
+  }
+
   loadMessages(messages: readonly Message[]): void {
     this.messages = [
       {
@@ -439,7 +466,7 @@ export class Agent {
             toolName: tc.name,
             args: parsedArgs,
             cwd: this.context.cwd,
-            userPrompt: userInput,
+            userPrompts: this.getRecentDirectUserPrompts(3),
             agentsDir: this.context.agentsDir,
             signal,
           });

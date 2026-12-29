@@ -99,6 +99,7 @@ export function createSubagentTool(options: SubagentToolOptions): Tool {
         memoryStore: mode === "full" ? options.parent.memoryStore : undefined,
         reasoningEffort: options.parent.reasoningEffort,
         maxToolIterations,
+        getDirectUserPrompts: () => options.parent.getRecentDirectUserPrompts(3),
       });
 
       const parentMemories = options.parent.getLoadedMemories();

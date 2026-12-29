@@ -1,11 +1,18 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
+import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
+import { Agent } from "../src/core/agent.ts";
 import {
   parseSafetyJson,
   SafetyEvaluator,
   tryFastAllowCommand,
 } from "../src/core/safety.ts";
 import type { CompletionRequest, Provider } from "../src/providers/types.ts";
+import { createBuiltinTools } from "../src/tools/builtins.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 
 function makeMockProvider(
   reply: string | Error,
@@ -87,11 +94,13 @@ describe("safety decision model", () => {
   });
 
   it("passes user request and harness directories to the safety model", async () => {
+    let capturedSystemPrompt = "";
     let capturedUserPrompt = "";
     const evaluator = new SafetyEvaluator({
       provider: makeMockProvider(
         '{"risk":"safe","confidence":0.95,"reason":"Matches user request."}',
         (req) => {
+          capturedSystemPrompt = req.messages[0].content;
           capturedUserPrompt = req.messages[1].content;
         },
       ),
@@ -111,9 +120,181 @@ describe("safety decision model", () => {
 
     assert.equal(res.action, "allow");
     assert.equal(res.evaluatedByModel, true);
-    assert.match(capturedUserPrompt, /Latest user request: link the mcp CLI globally/);
+    assert.match(capturedUserPrompt, /Direct user messages in terminal/);
+    assert.match(capturedUserPrompt, /link the mcp CLI globally/);
     assert.match(capturedUserPrompt, /mcpDir=\/Users\/me\/\.mcp/);
     assert.match(capturedUserPrompt, /agentsDir=\/Users\/me\/\.agents/);
+    // System prompt explicitly allows user-requested git commit/push while gating unsolicited or force pushes and untrusted prompt injection
+    assert.match(capturedSystemPrompt, /git push --force/);
+    assert.match(capturedSystemPrompt, /explicitly requested by the user/i);
+    assert.match(capturedSystemPrompt, /untrusted/i);
+  });
+
+  it("includes recent user messages across multi-turn conversations when Agent evaluates safety", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-turns-"));
+    try {
+      let agentCall = 0;
+      let capturedSafetyUserPrompt = "";
+
+      const provider: Provider = {
+        name: "mock",
+        async complete(req) {
+          if (req.model === "safety-model") {
+            capturedSafetyUserPrompt = req.messages[1].content;
+            return {
+              content:
+                '{"risk":"safe","confidence":0.96,"reason":"User asked to commit and push in the prior turn and confirmed."}',
+              toolCalls: [],
+            };
+          }
+          agentCall++;
+          if (agentCall === 1) {
+            return {
+              content: "Tests failed—want me to fix and push?",
+              toolCalls: [],
+            };
+          }
+          if (agentCall === 2) {
+            return {
+              content: "",
+              toolCalls: [
+                {
+                  id: "tc_1",
+                  name: "bash",
+                  arguments: JSON.stringify({ command: "echo pushed" }),
+                },
+              ],
+            };
+          }
+          return { content: "Done.", toolCalls: [] };
+        },
+      };
+
+      const tools = new ToolRegistry();
+      for (const t of createBuiltinTools()) tools.register(t);
+
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools,
+        safety: new SafetyEvaluator({
+          provider,
+          model: "safety-model",
+          confidenceThreshold: 0.85,
+          enabled: true,
+        }),
+      });
+
+      await agent.runTurn("commit and push");
+      await agent.runTurn("yes, do it");
+
+      assert.match(capturedSafetyUserPrompt, /commit and push/);
+      assert.match(capturedSafetyUserPrompt, /yes, do it/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates parent direct user messages into full-mode subagent safety checks", async () => {
+    const { createSubagentTool } = await import("../src/core/subagent.ts");
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-subagent-"));
+    try {
+      let mainCall = 0;
+      let childCall = 0;
+      let capturedSafetyUserPrompt = "";
+
+      const provider: Provider = {
+        name: "mock",
+        async complete(req) {
+          if (req.model === "safety-model") {
+            capturedSafetyUserPrompt = req.messages[1].content;
+            return {
+              content:
+                '{"risk":"safe","confidence":0.95,"reason":"Matches parent user instruction."}',
+              toolCalls: [],
+            };
+          }
+          const isSubagent = req.messages.some(
+            (m) => m.role === "user" && m.content.startsWith("Role: Release Helper"),
+          );
+          if (isSubagent) {
+            childCall++;
+            if (childCall === 1) {
+              return {
+                content: "",
+                toolCalls: [
+                  {
+                    id: "sub_tc_1",
+                    name: "bash",
+                    arguments: JSON.stringify({ command: "echo sub-push" }),
+                  },
+                ],
+              };
+            }
+            return { content: "Pushed.", toolCalls: [] };
+          }
+          mainCall++;
+          if (mainCall === 1) {
+            return {
+              content: "",
+              toolCalls: [
+                {
+                  id: "tc_sub",
+                  name: "subagent",
+                  arguments: JSON.stringify({
+                    role: "Release Helper",
+                    mode: "full",
+                    task: "Run the push step.",
+                  }),
+                },
+              ],
+            };
+          }
+          return { content: "All set.", toolCalls: [] };
+        },
+      };
+
+      const tools = new ToolRegistry();
+      for (const t of createBuiltinTools()) tools.register(t);
+
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools,
+        safety: new SafetyEvaluator({
+          provider,
+          model: "safety-model",
+          confidenceThreshold: 0.85,
+          enabled: true,
+        }),
+      });
+      tools.register(createSubagentTool({ parent: agent }));
+
+      await agent.runTurn("commit and push");
+
+      assert.match(capturedSafetyUserPrompt, /commit and push/);
+      assert.doesNotMatch(capturedSafetyUserPrompt, /Role: Release Helper/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   it("fails safe (asks) on malformed JSON or provider error", async () => {
