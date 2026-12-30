@@ -95,7 +95,11 @@ export interface AgentOptions {
    * rather than direct terminal input from the user).
    */
   getDirectUserPrompts?: () => readonly string[];
+  /** Approvals list to share, so a subagent's approvals also inform its parent. */
+  approvals?: string[];
 }
+
+const MAX_APPROVALS = 10;
 
 export function estimateMessageTokens(messages: readonly Message[]): number {
   let chars = 0;
@@ -124,10 +128,11 @@ export class Agent {
   readonly memoryStore?: MemoryStore;
   readonly maxToolIterations: number;
   private readonly getDirectUserPromptsOverride?: () => readonly string[];
+  /** Actions the user approved this session, passed to the safety model as intent. */
+  readonly approvals: string[];
 
   private messages: Message[];
   private loadedMemories: MemoryEntry[] = [];
-  private sessionAutoApprove = false;
   private usage: SessionUsage = {
     promptTokens: 0,
     completionTokens: 0,
@@ -149,6 +154,7 @@ export class Agent {
     this.maxToolIterations =
       options.maxToolIterations ?? options.context.settings.maxToolIterations;
     this.getDirectUserPromptsOverride = options.getDirectUserPrompts;
+    this.approvals = options.approvals ?? [];
     this.messages = [
       { role: "system", content: buildSystemPrompt(this.context) },
     ];
@@ -345,6 +351,7 @@ export class Agent {
 
   clear(): void {
     this.profiles?.reset();
+    this.approvals.length = 0;
     this.messages = [
       {
         role: "system",
@@ -472,12 +479,13 @@ export class Agent {
 
         hooks.onToolStart?.({ name: tc.name, summary, args: parsedArgs });
 
-        if (!this.sessionAutoApprove && shouldCheckSafety(tool, parsedArgs, toolCtx)) {
+        if (shouldCheckSafety(tool, parsedArgs, toolCtx)) {
           const assessment = await this.safety.evaluate({
             toolName: tc.name,
             args: parsedArgs,
             cwd: this.context.cwd,
             userPrompts: this.getRecentDirectUserPrompts(3),
+            approvals: this.approvals,
             agentsDir: this.context.agentsDir,
             signal,
           });
@@ -495,9 +503,11 @@ export class Agent {
                 })
               : "deny";
 
-            if (decision === "always") {
-              this.sessionAutoApprove = true;
-            } else if (decision === "deny") {
+            if (decision !== "deny") {
+              const scope = decision === "always" ? "always" : "once";
+              this.approvals.push(`[${scope}] ${tc.name}: ${summary}`);
+              this.approvals.splice(0, this.approvals.length - MAX_APPROVALS);
+            } else {
               const denied: ToolResult = {
                 output: "Action denied by user.",
                 isError: true,

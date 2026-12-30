@@ -100,6 +100,7 @@ export function createSubagentTool(options: SubagentToolOptions): Tool {
         reasoningEffort: options.parent.reasoningEffort,
         maxToolIterations,
         getDirectUserPrompts: () => options.parent.getRecentDirectUserPrompts(3),
+        approvals: options.parent.approvals,
       });
 
       const parentMemories = options.parent.getLoadedMemories();

@@ -214,6 +214,74 @@ describe("safety decision model", () => {
     }
   });
 
+  it("passes earlier approvals to the safety model instead of skipping later checks", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-approvals-"));
+    try {
+      const safetyPrompts: string[] = [];
+      const commands = ["echo one", "echo two", "rm -rf build"];
+      let agentCall = 0;
+
+      const provider: Provider = {
+        name: "mock",
+        async complete(req) {
+          if (req.model === "safety-model") {
+            safetyPrompts.push(req.messages[1].content);
+            return {
+              content: '{"risk":"risky","confidence":0.9,"reason":"Mock risky."}',
+              toolCalls: [],
+            };
+          }
+          const command = commands[agentCall++];
+          if (!command) return { content: "Done.", toolCalls: [] };
+          return {
+            content: "",
+            toolCalls: [{ id: `tc_${agentCall}`, name: "bash", arguments: JSON.stringify({ command }) }],
+          };
+        },
+      };
+
+      const tools = new ToolRegistry();
+      for (const t of createBuiltinTools()) tools.register(t);
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools,
+        safety: new SafetyEvaluator({
+          provider,
+          model: "safety-model",
+          confidenceThreshold: 0.85,
+          enabled: true,
+        }),
+      });
+
+      const answers = ["allow", "always", "deny"] as const;
+      let approvalCount = 0;
+      await agent.runTurn("run the commands", {
+        async onApprovalRequest() {
+          return answers[approvalCount++];
+        },
+      });
+
+      // "always" must not turn the gate off: the destructive command is still checked
+      assert.equal(safetyPrompts.length, 3);
+      assert.equal(approvalCount, 3);
+      assert.doesNotMatch(safetyPrompts[0], /approved earlier/);
+      assert.match(safetyPrompts[2], /\[once\] bash: echo one/);
+      assert.match(safetyPrompts[2], /\[always\] bash: echo two/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("propagates parent direct user messages into full-mode subagent safety checks", async () => {
     const { createSubagentTool } = await import("../src/core/subagent.ts");
     const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-subagent-"));

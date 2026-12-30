@@ -38,6 +38,7 @@ Before running shell commands (`bash`), MCP tools, or writes outside the workspa
 
 - If `risk === "safe"` and `confidence >= safetyConfidenceThreshold` (default `0.85`), the action runs automatically.
 - If `risk === "risky"`, confidence is below the threshold, or the decision model fails, `mcp` prompts you inline (`[y/N/a(lways)]`).
+- Your answers count as intent: the decision model sees what you approved this session and allows similar actions without asking again. `a(lways)` says you trust that kind of action; a clearly different or more destructive action still asks.
 
 Adjust at runtime with `/safety [on|off|model <id>|threshold <0-1>]` or `--no-safety`.
 
