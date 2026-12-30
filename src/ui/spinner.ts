@@ -4,6 +4,9 @@ const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", 
 
 export interface SpinnerOptions {
   write: (text: string) => void;
+  /** Optional coordinated live region (e.g. above a pinned input prompt). */
+  liveWrite?: (text: string) => void;
+  liveClear?: () => void;
   isTTY?: boolean;
   color?: boolean;
   intervalMs?: number;
@@ -23,6 +26,8 @@ function truncate(text: string, maxLength: number): string {
  */
 export class ThinkingSpinner {
   private readonly write: (text: string) => void;
+  private readonly liveWrite?: (text: string) => void;
+  private readonly liveClear?: () => void;
   private readonly isTTY: boolean;
   private readonly color: boolean;
   private readonly intervalMs: number;
@@ -34,6 +39,8 @@ export class ThinkingSpinner {
 
   constructor(options: SpinnerOptions) {
     this.write = options.write;
+    this.liveWrite = options.liveWrite;
+    this.liveClear = options.liveClear;
     this.isTTY = options.isTTY ?? false;
     this.color = options.color ?? false;
     this.intervalMs = options.intervalMs ?? 80;
@@ -66,7 +73,11 @@ export class ThinkingSpinner {
       this.timer = null;
     }
     if (this.isTTY) {
-      this.write("\r\x1b[2K");
+      if (this.liveClear) {
+        this.liveClear();
+      } else {
+        this.write("\r\x1b[2K");
+      }
     }
   }
 
@@ -80,8 +91,12 @@ export class ThinkingSpinner {
     // wrap, leaving stale frames behind when only the current row is cleared.
     const label = truncate(this.label, Math.max(0, this.columns - 3));
     const text = this.color
-      ? `\r\x1b[2K${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${label}${ANSI.reset}`
-      : `\r\x1b[2K${frame} ${label}`;
-    this.write(text);
+      ? `${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${label}${ANSI.reset}`
+      : `${frame} ${label}`;
+    if (this.liveWrite) {
+      this.liveWrite(text);
+    } else {
+      this.write(`\r\x1b[2K${text}`);
+    }
   }
 }

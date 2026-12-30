@@ -15,7 +15,12 @@ import type {
 import { createAtCompleter, getSlashCompletions } from "./completer.ts";
 import { formatUnifiedDiff } from "./diff.ts";
 import { getGitFooterSummary } from "./git.ts";
-import { readInteractivePrompt, TurnInputQueue } from "./input.ts";
+import {
+  createInteractivePrompt,
+  type InteractivePrompt,
+  type PromptInput,
+  type PromptOutput,
+} from "./input.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { formatPath, shortenHomeInText } from "./path.ts";
 import { ThinkingSpinner } from "./spinner.ts";
@@ -303,27 +308,42 @@ function createTurnHooks(
     renderMarkdown?: boolean;
     showSpinner?: boolean;
     thinkingDisplay?: ThinkingDisplayMode;
+    output?: InteractivePrompt;
+    columns?: number;
   } = {},
 ): { hooks: AgentHooks; finishStreamLine: () => void; resetStream: () => void } {
   const isTTY = options.showSpinner ?? Boolean(process.stdout.isTTY);
-  const columns = process.stdout.columns ?? 80;
+  const columns = options.columns ?? process.stdout.columns ?? 80;
+  const coordinated = options.output;
+  const write = (text: string) => {
+    if (coordinated) coordinated.write(text);
+    else process.stdout.write(text);
+  };
+  const writeLine = (text = "") => {
+    if (coordinated) coordinated.writeAbove(text);
+    else console.log(text);
+  };
 
   const renderer = new StreamingMarkdownRenderer({
-    write: (text) => process.stdout.write(text),
+    write,
     color: useColor,
     columns,
     enabled: options.renderMarkdown ?? useColor,
   });
 
   const spinner = new ThinkingSpinner({
-    write: (text) => process.stdout.write(text),
+    write,
+    liveWrite: coordinated ? (text) => coordinated.writeStatus(text) : undefined,
+    liveClear: coordinated ? () => coordinated.clearStatus() : undefined,
     isTTY,
     color: useColor,
     columns,
   });
 
   const thinking = new ThinkingDisplay({
-    write: (text) => process.stdout.write(text),
+    write,
+    liveWrite: coordinated ? (text) => coordinated.writeStatus(text) : undefined,
+    liveClear: coordinated ? () => coordinated.clearStatus() : undefined,
     mode: options.thinkingDisplay ?? "compact",
     isTTY,
     color: useColor,
@@ -339,9 +359,10 @@ function createTurnHooks(
     thinking.finish();
     renderer.flush();
     if (renderer.hasOutput && !renderer.endedWithNewline) {
-      process.stdout.write("\n");
+      write("\n");
       renderer.endedWithNewline = true;
     }
+    coordinated?.flush();
   };
 
   const hooks: AgentHooks = {
@@ -349,7 +370,7 @@ function createTurnHooks(
       if (decision.changed) {
         const verb = decision.previousTier ? "escalated" : "route";
         const reasonPart = decision.reason ? ` — ${decision.reason}` : "";
-        console.log(
+        writeLine(
           paint(
             ANSI.dim,
             `${verb} → ${decision.model} (${decision.tier})${reasonPart}`,
@@ -376,7 +397,7 @@ function createTurnHooks(
       if (isTTY) {
         spinner.start(displaySummary ? `${name} ${displaySummary}` : `Running ${name}...`);
       } else {
-        console.log(
+        writeLine(
           `${paint(ANSI.cyan, "▶")} ${paint(ANSI.bold, name)} ${paint(ANSI.dim, displaySummary)}`,
         );
       }
@@ -390,11 +411,11 @@ function createTurnHooks(
       const pct = Math.round(assessment.confidence * 100);
       if (activeTool && !activeTool.warned && isTTY) {
         activeTool.warned = true;
-        console.log(
+        writeLine(
           `${paint(ANSI.cyan, "▶")} ${paint(ANSI.bold, activeTool.name)} ${paint(ANSI.dim, activeTool.summary)}`,
         );
       }
-      console.log(
+      writeLine(
         paint(
           ANSI.yellow,
           `  ⚠ safety: ${assessment.risk} (${pct}% confidence) — ${assessment.reason}`,
@@ -406,7 +427,7 @@ function createTurnHooks(
       spinner.stop();
       const displaySummary = shortenHomeInText(summary);
       if (diff) {
-        console.log(formatUnifiedDiff(diff, { color: useColor }));
+        writeLine(formatUnifiedDiff(diff, { color: useColor }));
       }
       const decision = await askApproval(
         `${paint(ANSI.yellow, `?`)} Allow ${paint(ANSI.bold, name)} (${displaySummary})? ${paint(ANSI.dim, "[y/N/a(lways)]")} `,
@@ -426,7 +447,7 @@ function createTurnHooks(
       : {}),
     onSubagentProgress({ role, message }) {
       spinner.stop();
-      console.log(paint(ANSI.dim, `  ↳ [${role}] ${message}`));
+      writeLine(paint(ANSI.dim, `  ↳ [${role}] ${message}`));
       spinner.start(`Running ${role}...`);
     },
     onToolEnd({ name, result }) {
@@ -439,13 +460,13 @@ function createTurnHooks(
       if (isTTY && (!activeTool || !activeTool.warned)) {
         const summaryPart = summary ? ` ${paint(ANSI.dim, summary)}` : "";
         const previewPart = preview ? ` ${paint(ANSI.dim, `— ${preview}`)}` : "";
-        console.log(`${icon} ${paint(ANSI.bold, name)}${summaryPart}${previewPart}`);
+        writeLine(`${icon} ${paint(ANSI.bold, name)}${summaryPart}${previewPart}`);
       } else {
-        console.log(`  ${icon} ${paint(ANSI.dim, preview)}`);
+        writeLine(`  ${icon} ${paint(ANSI.dim, preview)}`);
       }
       activeTool = null;
       if (result.diff) {
-        console.log(formatUnifiedDiff(result.diff, { color: useColor }));
+        writeLine(formatUnifiedDiff(result.diff, { color: useColor }));
       }
     },
     onTurnComplete({ usage }) {
@@ -459,9 +480,9 @@ function createTurnHooks(
       ensureNewline();
       if (lastUsage) {
         const footer = formatUsageFooter(lastUsage);
-        if (footer) console.log(paint(ANSI.dim, footer));
+        if (footer) writeLine(paint(ANSI.dim, footer));
       }
-      if (renderer.hasOutput || lastUsage) process.stdout.write("\n");
+      if (renderer.hasOutput || lastUsage) write("\n");
     },
     resetStream() {
       spinner.stop();
@@ -544,6 +565,9 @@ export interface InteractiveOptions {
   raw?: boolean;
   getMcpStatuses?: () => McpServerStatus[];
   reloadMcp?: () => Promise<McpServerStatus[]>;
+  input?: PromptInput;
+  output?: PromptOutput;
+  skipBanner?: boolean;
 }
 
 /** Runs the REPL. Returns the session ID to resume if the user ran /reload. */
@@ -554,7 +578,11 @@ export async function runInteractive(
   const { commands, sessionStore, resumed, mcpServerCount } = options;
   const initialSession = options.session;
   let activeSession = initialSession;
-  printBanner(agent, mcpServerCount, activeSession, resumed);
+  const inputStream = options.input ?? process.stdin;
+  const outputStream = options.output ?? process.stdout;
+  if (!options.skipBanner) {
+    printBanner(agent, mcpServerCount, activeSession, resumed);
+  }
 
   const getModelIds = async (): Promise<string[]> => {
     if (!agent.provider.listModels) return [];
@@ -579,30 +607,65 @@ export async function runInteractive(
   let running = true;
   let reloading = false;
   let activeAbort: AbortController | null = null;
-  const queuedMessages: string[] = [];
+  let baseFooter = `${formatPath(agent.context.cwd)} · ${agent.provider.name}:${agent.model} (${agent.reasoningEffort ?? "default"})`;
+
+  const formatFooter = (): string => {
+    const queuedCount = persistentPrompt.queueLength;
+    if (queuedCount > 0) {
+      return `${baseFooter} · ${queuedCount} queued`;
+    }
+    if (activeAbort) {
+      return `${baseFooter} · enter to queue`;
+    }
+    return baseFooter;
+  };
 
   const cancelActiveTurn = () => {
     if (activeAbort) {
-      queuedMessages.length = 0;
+      persistentPrompt.clearQueued();
       activeAbort.abort();
-      process.stdout.write("\r\x1b[2K");
-      console.log(paint(ANSI.dim, "[cancelled]"));
+      persistentPrompt.writeAbove(paint(ANSI.dim, "[cancelled]"));
     }
   };
+
+  const persistentPrompt = createInteractivePrompt({
+    prompt: `${paint(ANSI.bold + ANSI.magenta, "›")} `,
+    input: inputStream,
+    output: outputStream,
+    completer,
+    suggest,
+    history: promptHistory,
+    color: useColor,
+    border: true,
+    footer: formatFooter,
+    onQueue: (result, queueLength) => {
+      const rawSnippet =
+        result.text.replace(/\s+/g, " ").trim() ||
+        `[${result.images.length} image(s)]`;
+      const snippet =
+        rawSnippet.length > 70 ? `${rawSnippet.slice(0, 69)}…` : rawSnippet;
+      persistentPrompt.writeAbove(
+        paint(ANSI.dim, `[queued #${queueLength}: ${snippet}]`),
+      );
+    },
+    onCancel: () => {
+      cancelActiveTurn();
+    },
+  });
 
   const onSigintDuringTurn = () => {
     cancelActiveTurn();
   };
   process.on("SIGINT", onSigintDuringTurn);
 
-  const askInteractiveLine = async (
+  const rawAskInteractiveLine = async (
     question: string,
     lineCompleter?: (line: string) => [string[], string],
   ): Promise<string> => {
     const promptRl = createInterface({
-      input: process.stdin,
-      output: process.stdout,
-      terminal: true,
+      input: inputStream,
+      output: outputStream,
+      terminal: Boolean(inputStream.isTTY),
       ...(lineCompleter ? { completer: lineCompleter } : {}),
     });
     try {
@@ -614,47 +677,66 @@ export async function runInteractive(
     }
   };
 
+  const askInteractiveLine = async (
+    question: string,
+    lineCompleter?: (line: string) => [string[], string],
+  ): Promise<string> => {
+    persistentPrompt.suspend();
+    try {
+      return await rawAskInteractiveLine(question, lineCompleter);
+    } finally {
+      persistentPrompt.resume();
+    }
+  };
+
+  const askMemoryScope = async (
+    proposal: MemoryProposal,
+  ): Promise<MemoryScopeDecision> => {
+    persistentPrompt.suspend();
+    try {
+      return await promptMemoryScope(proposal, rawAskInteractiveLine);
+    } finally {
+      persistentPrompt.resume();
+    }
+  };
+
+  const updateBaseFooter = async () => {
+    const thinking = agent.reasoningEffort ?? "default";
+    const gitSummary = await getGitFooterSummary(agent.context.cwd);
+    const location = gitSummary
+      ? `${formatPath(agent.context.cwd)} ${gitSummary}`
+      : formatPath(agent.context.cwd);
+    baseFooter = `${location} · ${agent.provider.name}:${agent.model} (${thinking})`;
+    persistentPrompt.refresh();
+  };
+
+  persistentPrompt.start();
+
   try {
     while (running) {
-      let trimmed: string;
-      let images: import("../providers/types.ts").ImageAttachment[] = [];
+      await updateBaseFooter();
+      const promptResult = await persistentPrompt.read();
 
-      const nextQueued = queuedMessages.shift();
-      if (nextQueued !== undefined) {
-        trimmed = nextQueued;
-        console.log(
-          `${paint(ANSI.bold + ANSI.magenta, "›")} ${paint(ANSI.dim, `[queued] ${trimmed}`)}`,
+      if (promptResult.eof) {
+        break;
+      }
+      if (promptResult.cancelled) {
+        if (promptResult.hadContent) {
+          continue;
+        }
+        break;
+      }
+
+      const trimmed = promptResult.text.trim();
+      const images = promptResult.images;
+      if (!trimmed && images.length === 0) continue;
+
+      if (promptResult.queued) {
+        const display =
+          trimmed.replace(/\s+/g, " ") || `[${images.length} image(s)]`;
+        persistentPrompt.writeAbove(
+          `${paint(ANSI.bold + ANSI.magenta, "›")} ${paint(ANSI.dim, `[queued] ${display}`)}`,
         );
-      } else {
-        const thinking = agent.reasoningEffort ?? "default";
-        const gitSummary = await getGitFooterSummary(agent.context.cwd);
-        const location = gitSummary
-          ? `${formatPath(agent.context.cwd)} ${gitSummary}`
-          : formatPath(agent.context.cwd);
-        const modelFooter = `${location} · ${agent.provider.name}:${agent.model} (${thinking})`;
-        const promptResult = await readInteractivePrompt({
-          prompt: `${paint(ANSI.bold + ANSI.magenta, "›")} `,
-          completer,
-          suggest,
-          history: promptHistory,
-          color: useColor,
-          border: true,
-          footer: modelFooter,
-        });
-
-        if (promptResult.eof) {
-          break;
-        }
-        if (promptResult.cancelled) {
-          if (promptResult.hadContent) {
-            continue;
-          }
-          break;
-        }
-
-        trimmed = promptResult.text.trim();
-        images = promptResult.images;
-        if (!trimmed && images.length === 0) continue;
       }
 
       if (trimmed && !trimmed.includes("\n")) {
@@ -665,18 +747,24 @@ export async function runInteractive(
         const shellCmd = trimmed.slice(1).trim();
         if (!shellCmd) continue;
         if (/^cd(\s|$)/.test(shellCmd)) {
-          console.log(
+          persistentPrompt.writeAbove(
             paint(
               ANSI.dim,
               "Note: ! commands run in a subshell, so cd won't change mcp's working directory. Use /cd <path> instead.",
             ),
           );
         }
-        const exitCode = await runShellEscape(shellCmd, agent.context.cwd);
-        if (exitCode !== 0) {
-          console.log(paint(ANSI.yellow, `[exit ${exitCode}]`));
+        persistentPrompt.suspend();
+        let exitCode = 0;
+        try {
+          exitCode = await runShellEscape(shellCmd, agent.context.cwd);
+        } finally {
+          persistentPrompt.resume();
         }
-        console.log("");
+        if (exitCode !== 0) {
+          persistentPrompt.writeAbove(paint(ANSI.yellow, `[exit ${exitCode}]`));
+        }
+        persistentPrompt.writeAbove("");
         continue;
       }
 
@@ -685,45 +773,20 @@ export async function runInteractive(
         turnImages = images,
       ) => {
         activeAbort = new AbortController();
-        const turnQueue = process.stdin.isTTY
-          ? new TurnInputQueue({
-              input: process.stdin,
-              onEnqueue: (msg) => {
-                queuedMessages.push(msg);
-                const snippet = msg.length > 70 ? `${msg.slice(0, 69)}…` : msg;
-                process.stdout.write("\r\x1b[2K");
-                console.log(
-                  paint(
-                    ANSI.dim,
-                    `[queued #${queuedMessages.length}: ${snippet}]`,
-                  ),
-                );
-              },
-              onCancel: () => {
-                cancelActiveTurn();
-              },
-            })
-          : null;
-
-        const askWhilePaused = async (question: string): Promise<string> => {
-          turnQueue?.pause();
-          try {
-            return await askInteractiveLine(question);
-          } finally {
-            turnQueue?.resume();
-          }
-        };
+        persistentPrompt.setTurnActive(true);
 
         const { hooks, finishStreamLine, resetStream } = createTurnHooks(
-          async (question) => parseApproval(await askWhilePaused(question)),
-          (proposal) => promptMemoryScope(proposal, askWhilePaused),
+          async (question) => parseApproval(await askInteractiveLine(question)),
+          askMemoryScope,
           {
             renderMarkdown: !options.raw && useColor,
+            showSpinner: Boolean(outputStream.isTTY),
             thinkingDisplay: agent.context.settings.thinkingDisplay,
+            output: persistentPrompt,
+            columns: outputStream.columns,
           },
         );
 
-        turnQueue?.start();
         try {
           await agent.runTurn(
             turnPrompt,
@@ -736,11 +799,13 @@ export async function runInteractive(
           resetStream();
           const error = err as Error;
           if (error.name !== "AbortError") {
-            console.error(`${paint(ANSI.red, "Error:")} ${error.message}\n`);
+            persistentPrompt.writeAbove(
+              `${paint(ANSI.red, "Error:")} ${error.message}\n`,
+            );
           }
         } finally {
-          turnQueue?.stop();
           activeAbort = null;
+          persistentPrompt.setTurnActive(false);
           await persistSession(sessionStore, activeSession, agent).catch(() => {});
         }
       };
@@ -755,15 +820,14 @@ export async function runInteractive(
           },
           getMcpStatuses: () => options.getMcpStatuses?.() ?? [],
           reloadMcp: options.reloadMcp,
-          write: (msg) => console.log(`${msg}\n`),
+          write: (msg) => persistentPrompt.writeAbove(`${msg}\n`),
           clearScreen: () => {
-            if (process.stdout.isTTY) {
-              process.stdout.write("\x1b[2J\x1b[3J\x1b[H");
+            if (outputStream.isTTY) {
+              persistentPrompt.clearScreen();
             }
           },
           ask: askInteractiveLine,
-          askMemoryScope: (proposal) =>
-            promptMemoryScope(proposal, askInteractiveLine),
+          askMemoryScope,
           runPrompt: (prompt) => executeAgentTurn(prompt, images),
           exit: () => {
             running = false;
@@ -772,7 +836,7 @@ export async function runInteractive(
             await persistSession(sessionStore, activeSession, agent, {
               force: true,
             });
-            console.log(
+            persistentPrompt.writeAbove(
               paint(ANSI.dim, `Reloading session ${activeSession.id}...\n`),
             );
             reloading = true;
@@ -786,6 +850,7 @@ export async function runInteractive(
       await executeAgentTurn(trimmed, images);
     }
   } finally {
+    persistentPrompt.stop();
     process.off("SIGINT", onSigintDuringTurn);
   }
 

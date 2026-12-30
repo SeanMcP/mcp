@@ -3,6 +3,9 @@ import { ANSI } from "./ansi.ts";
 
 export interface ThinkingDisplayOptions {
   write: (text: string) => void;
+  /** Optional coordinated live region (e.g. above a pinned input prompt). */
+  liveWrite?: (text: string) => void;
+  liveClear?: () => void;
   mode?: ThinkingDisplayMode;
   isTTY?: boolean;
   color?: boolean;
@@ -48,6 +51,8 @@ function extractTailLines(text: string, count: number, maxWidth: number): string
  */
 export class ThinkingDisplay {
   private readonly write: (text: string) => void;
+  private readonly liveWrite?: (text: string) => void;
+  private readonly liveClear?: () => void;
   private mode: ThinkingDisplayMode;
   private readonly isTTY: boolean;
   private readonly color: boolean;
@@ -62,6 +67,8 @@ export class ThinkingDisplay {
 
   constructor(options: ThinkingDisplayOptions) {
     this.write = options.write;
+    this.liveWrite = options.liveWrite;
+    this.liveClear = options.liveClear;
     this.mode = options.mode ?? "compact";
     this.isTTY = options.isTTY ?? false;
     this.color = options.color ?? false;
@@ -128,12 +135,13 @@ export class ThinkingDisplay {
     const avail = Math.max(10, this.columns - prefix.length - 1);
     const line = `${prefix}${truncate(snippet, avail)}`;
     const styled = this.color ? `${ANSI.dim}${line}${ANSI.reset}` : line;
-    this.write(`\r\x1b[2K${styled}`);
+    if (this.liveWrite) this.liveWrite(styled);
+    else this.write(`\r\x1b[2K${styled}`);
     this.renderedLines = 1;
   }
 
   private renderTail(): void {
-    this.clearLive();
+    if (!this.liveWrite) this.clearLive();
     const contentWidth = Math.max(10, this.columns - 4);
     const lines = extractTailLines(this.buffer, this.tailLines, contentWidth);
     if (lines.length === 0) return;
@@ -145,12 +153,19 @@ export class ThinkingDisplay {
       this.color ? `${ANSI.dim}│ ${l}${ANSI.reset}` : `│ ${l}`,
     );
     const all = [header, ...body];
-    this.write(all.join("\n"));
+    const frame = all.join("\n");
+    if (this.liveWrite) this.liveWrite(frame);
+    else this.write(frame);
     this.renderedLines = all.length;
   }
 
   private clearLive(): void {
     if (!this.isTTY || this.renderedLines === 0) return;
+    if (this.liveClear) {
+      this.liveClear();
+      this.renderedLines = 0;
+      return;
+    }
     if (this.renderedLines === 1) {
       this.write("\r\x1b[2K");
     } else {

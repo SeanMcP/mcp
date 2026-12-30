@@ -13,15 +13,23 @@ export interface PromptSuggestionResult {
   substring: string;
 }
 
+export type PromptInput = NodeJS.ReadableStream & {
+  isTTY?: boolean;
+  isRaw?: boolean;
+  setRawMode?: (mode: boolean) => void;
+  resume?: () => void;
+  pause?: () => void;
+};
+
+export type PromptOutput = NodeJS.WritableStream & {
+  columns?: number;
+  isTTY?: boolean;
+};
+
 export interface ReadPromptOptions {
   prompt: string;
-  input?: NodeJS.ReadableStream & {
-    isTTY?: boolean;
-    setRawMode?: (mode: boolean) => void;
-    resume?: () => void;
-    pause?: () => void;
-  };
-  output?: NodeJS.WritableStream & { columns?: number; isTTY?: boolean };
+  input?: PromptInput;
+  output?: PromptOutput;
   completer?: (line: string) => Promise<[string[], string]> | [string[], string];
   suggest?: (
     lineBeforeCursor: string,
@@ -33,7 +41,43 @@ export interface ReadPromptOptions {
   /** Draw a horizontal stroke above and below the prompt (visual only). */
   border?: boolean;
   /** Optional status line rendered immediately beneath the input area. */
-  footer?: string;
+  footer?: string | (() => string | undefined);
+}
+
+export interface InteractivePromptOptions extends ReadPromptOptions {
+  /** Called whenever the user presses Enter while a turn is active. */
+  onQueue?: (result: PromptResult, queueLength: number) => void;
+  /** Called when the user presses Ctrl+C on an empty buffer during an active turn. */
+  onCancel?: () => void;
+  /** Called on EOF (Ctrl+D on empty buffer when idle, or stdin end). */
+  onEof?: () => void;
+}
+
+export interface InteractivePrompt {
+  start(): void;
+  stop(): void;
+  read(): Promise<PromptResult>;
+  setTurnActive(active: boolean): void;
+  readonly queueLength: number;
+  clearQueued(): void;
+  /** Stream arbitrary text (may be partial lines); renders above the pinned input. */
+  write(text: string): void;
+  /** Write a complete line or block above the pinned input, preserving the current draft. */
+  writeAbove(text: string): void;
+  /** Replace the transient status/spinner/thinking region above the pinned input. */
+  writeStatus(text: string): void;
+  /** Clear the transient status region above the pinned input. */
+  clearStatus(): void;
+  /** Commit any unfinished streamed partial line above the pinned input. */
+  flush(): void;
+  /** Redraw the pinned input (e.g. after footer changes). */
+  refresh(): void;
+  /** Clear screen and redraw the pinned input. */
+  clearScreen(): void;
+  /** Temporarily release stdin/raw-mode and hide the input while keeping the draft intact. */
+  suspend(): void;
+  /** Re-acquire stdin/raw-mode and redraw the preserved draft. */
+  resume(): void;
 }
 
 export interface PromptResult {
@@ -42,6 +86,7 @@ export interface PromptResult {
   hadContent?: boolean;
   cancelled?: boolean;
   eof?: boolean;
+  queued?: boolean;
 }
 
 export const BRACKETED_PASTE_ON = "\x1b[?2004h";
@@ -501,6 +546,25 @@ function formatPreviewLines(
 }
 
 /**
+ * Persistent bottom-pinned interactive prompt controller.
+ *
+ * Keeps a single raw-mode editor alive for the entire interactive session:
+ * - Output (`write`, `writeAbove`, `writeStatus`) atomically erases the prompt,
+ *   prints above it, and redraws the live draft underneath inside a synchronized
+ *   terminal update (`\x1b[?2026h` ... `\x1b[?2026l`).
+ * - Pressing Enter while idle submits immediately; pressing Enter while a turn
+ *   is active (`setTurnActive(true)`) queues the full payload (text + images)
+ *   without disturbing the running turn.
+ * - `suspend()` / `resume()` temporarily release stdin for modal prompts or
+ *   shell escapes while preserving the user's draft.
+ */
+export function createInteractivePrompt(
+  options: InteractivePromptOptions,
+): InteractivePrompt {
+  return createPromptEngine(options, false).controller;
+}
+
+/**
  * Interactive single-turn prompt reader with:
  * - Terminal bracketed paste (`\x1b[?2004h` / `\x1b[200~...\x1b[201~`) so long
  *   multiline text & quotes are buffered as one prompt instead of submitting on `\n`
@@ -512,8 +576,17 @@ function formatPreviewLines(
 export async function readInteractivePrompt(
   options: ReadPromptOptions,
 ): Promise<PromptResult> {
-  const input: NonNullable<ReadPromptOptions["input"]> = options.input ?? process.stdin;
-  const output: NonNullable<ReadPromptOptions["output"]> = options.output ?? process.stdout;
+  const { controller, oneShotPromise } = createPromptEngine(options, true);
+  controller.start();
+  return oneShotPromise;
+}
+
+function createPromptEngine(
+  options: InteractivePromptOptions,
+  oneShot: boolean,
+): { controller: InteractivePrompt; oneShotPromise: Promise<PromptResult> } {
+  const input: PromptInput = options.input ?? process.stdin;
+  const output: PromptOutput = options.output ?? process.stdout;
   const clipboardReader = options.clipboardImageReader ?? readClipboardImage;
   const imagePathLoader = options.imagePathLoader ?? tryLoadImageFromPastedPath;
   const history = options.history ?? [];
@@ -525,35 +598,107 @@ export async function readInteractivePrompt(
   let historyIdx = history.length;
   let draftBeforeHistory: string | null = null;
   let cursorRowFromTop = 0;
+  let rendered = false;
+  let transientRows = 0;
+  let liveStatus: string | null = null;
+  let partialLine = "";
   let activeSuggestions: PromptSuggestionResult = { items: [], substring: "" };
   let selectedSuggestion = 0;
   let previewHidden = false;
 
-  let lastCols = Math.max(20, output.columns ?? 80);
-
-  const onResize = () => {
-    const nextCols = Math.max(20, output.columns ?? 80);
-    if (nextCols !== lastCols) {
-      // Re-measure cursor row roughly against new width or just clear current line if shrunk
-      cursorRowFromTop = Math.min(cursorRowFromTop, 100);
-      lastCols = nextCols;
-      render();
-    }
+  let started = false;
+  let stopped = false;
+  let suspendDepth = 0;
+  let turnActive = false;
+  let wasRaw = false;
+  let keyEscapeBuf = "";
+  let escTimer: ReturnType<typeof setTimeout> | null = null;
+  // Serialize async handlers so pasted chunks & keystrokes execute in strict order
+  let queue = Promise.resolve();
+  const enqueue = (fn: () => void | Promise<void>) => {
+    queue = queue.then(fn).catch(() => {});
   };
+
+  const queued: PromptResult[] = [];
+  let readWaiter: ((result: PromptResult) => void) | null = null;
+
+  let resolveOneShot!: (result: PromptResult) => void;
+  const oneShotPromise = new Promise<PromptResult>((resolve) => {
+    resolveOneShot = resolve;
+  });
+
+  let lastCols = Math.max(20, output.columns ?? 80);
 
   const promptVisibleLen = stripAnsi(options.prompt).length;
 
-  const computeSuggestions = async (): Promise<PromptSuggestionResult> => {
-    if (!options.suggest) return { items: [], substring: "" };
-    const before = buf.getTextBeforeCursor();
-    if (!before.startsWith("/") && !/^\s+\//.test(before)) {
-      return { items: [], substring: "" };
-    }
-    return options.suggest(before);
+  const isVisible = () => started && !stopped && suspendDepth === 0;
+
+  const resetDraft = () => {
+    buf.clear();
+    historyIdx = history.length;
+    draftBeforeHistory = null;
+    activeSuggestions = { items: [], substring: "" };
+    selectedSuggestion = 0;
+    previewHidden = false;
   };
 
-  const render = (opts: { clearPreviewOnly?: boolean; finalize?: boolean } = {}) => {
-    const cols = Math.max(20, output.columns ?? 80);
+  const resolveFooter = (): string | undefined =>
+    typeof options.footer === "function" ? options.footer() : options.footer;
+
+  const buildEraseInput = (): string => {
+    if (!rendered) return "";
+    const up = cursorRowFromTop > 0 ? `\x1b[${cursorRowFromTop}A` : "";
+    rendered = false;
+    cursorRowFromTop = 0;
+    return `${up}\r\x1b[J`;
+  };
+
+  const buildEraseAll = (): string => {
+    let seq = buildEraseInput();
+    if (transientRows > 0) {
+      seq += `\x1b[${transientRows}A\r\x1b[J`;
+      transientRows = 0;
+    }
+    return seq;
+  };
+
+  const buildTransientBlock = (cols: number): string => {
+    const text = partialLine || liveStatus;
+    if (!text) {
+      transientRows = 0;
+      return "";
+    }
+    const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+    transientRows = countDisplayRows(normalized, cols);
+    return `${normalized}\n`;
+  };
+
+  const buildFinalizedPrompt = (cols: number): string => {
+    const { display } = buf.getDisplayInfo();
+    const showBorder = Boolean(options.border);
+    const stroke = showBorder
+      ? useColor
+        ? `${ANSI.dim}${"─".repeat(Math.max(1, cols - 1))}${ANSI.reset}`
+        : "─".repeat(Math.max(1, cols - 1))
+      : "";
+    const styledDisplay = useColor
+      ? display.replace(
+          /\[(Pasted text #\d+: [^\]]+|Image #\d+: [^\]]+)\]/g,
+          `${ANSI.cyan}[$1]${ANSI.reset}`,
+        )
+      : display;
+    let out = "";
+    if (showBorder) out += `${stroke}\n`;
+    out += `${options.prompt}${styledDisplay}`;
+    if (showBorder) out += `\n${stroke}`;
+    out += "\n";
+    return out;
+  };
+
+  const buildInputFrame = (
+    cols: number,
+    opts: { clearPreviewOnly?: boolean } = {},
+  ): string => {
     const { display, cursorOffset } = buf.getDisplayInfo();
     const showBorder = Boolean(options.border);
     const stroke = showBorder
@@ -562,8 +707,9 @@ export async function readInteractivePrompt(
         : "─".repeat(Math.max(1, cols - 1))
       : "";
     const footerLine = (() => {
-      if (!options.footer || opts.finalize) return "";
-      let text = options.footer;
+      const configured = resolveFooter();
+      if (!configured) return "";
+      let text = configured;
       const visibleLen = stripAnsi(text).length;
       if (visibleLen > cols - 1) {
         const plain = stripAnsi(text);
@@ -572,21 +718,6 @@ export async function readInteractivePrompt(
       return useColor ? `${ANSI.dim}${text}${ANSI.reset}` : text;
     })();
 
-    // Buffer the entire frame into a single write, wrapped in synchronized
-    // output (DEC mode 2026) and cursor hide/show so terminals never paint
-    // intermediate cursor positions while clearing/redrawing.
-    let frame = "";
-    if (!opts.finalize) {
-      frame += "\x1b[?2026h\x1b[?25l";
-    }
-
-    // Move cursor back to the top row of our previous render, then clear down
-    if (cursorRowFromTop > 0) {
-      frame += `\x1b[${cursorRowFromTop}A`;
-    }
-    frame += "\r\x1b[J";
-
-    // Highlight [Pasted text #N: ...] and [Image #N: ...] chips when color is enabled
     const styledDisplay = useColor
       ? display.replace(
           /\[(Pasted text #\d+: [^\]]+|Image #\d+: [^\]]+)\]/g,
@@ -594,19 +725,13 @@ export async function readInteractivePrompt(
         )
       : display;
 
+    let frame = "";
     if (showBorder) {
       frame += `${stroke}\n`;
     }
     frame += `${options.prompt}${styledDisplay}`;
     if (showBorder) {
       frame += `\n${stroke}`;
-    }
-
-    if (opts.finalize) {
-      frame += "\n";
-      output.write(frame);
-      cursorRowFromTop = 0;
-      return;
     }
 
     const totalRows = countDisplayRows(
@@ -658,15 +783,65 @@ export async function readInteractivePrompt(
       frame += `\x1b[${targetCol}C`;
     }
 
-    frame += "\x1b[?25h\x1b[?2026l";
-    output.write(frame);
-
+    rendered = true;
     cursorRowFromTop = targetRow;
+    return frame;
+  };
+
+  const render = (opts: { clearPreviewOnly?: boolean; finalize?: boolean } = {}) => {
+    if (!isVisible()) return;
+    const cols = Math.max(20, output.columns ?? 80);
+
+    if (opts.finalize) {
+      const erase = buildEraseInput();
+      output.write(`${erase}${buildFinalizedPrompt(cols)}`);
+      return;
+    }
+
+    // Buffer the entire frame into a single write, wrapped in synchronized
+    // output (DEC mode 2026) and cursor hide/show so terminals never paint
+    // intermediate cursor positions while clearing/redrawing.
+    const erase = rendered ? buildEraseInput() : "\r\x1b[J";
+    const frame = `\x1b[?2026h\x1b[?25l${erase}${buildInputFrame(cols, opts)}\x1b[?25h\x1b[?2026l`;
+    output.write(frame);
+  };
+
+  const redrawWithOutput = (committedText: string) => {
+    if (!isVisible()) {
+      if (committedText) output.write(committedText);
+      return;
+    }
+    const cols = Math.max(20, output.columns ?? 80);
+    const erase = buildEraseAll();
+    const transient = buildTransientBlock(cols);
+    const inputFrame = buildInputFrame(cols);
+    output.write(
+      `\x1b[?2026h\x1b[?25l${erase}${committedText}${transient}${inputFrame}\x1b[?25h\x1b[?2026l`,
+    );
+  };
+
+  const onResize = () => {
+    if (!isVisible()) return;
+    const nextCols = Math.max(20, output.columns ?? 80);
+    if (nextCols !== lastCols) {
+      lastCols = nextCols;
+      redrawWithOutput("");
+    }
+  };
+
+  const computeSuggestions = async (): Promise<PromptSuggestionResult> => {
+    if (!options.suggest) return { items: [], substring: "" };
+    const before = buf.getTextBeforeCursor();
+    if (!before.startsWith("/") && !/^\s+\//.test(before)) {
+      return { items: [], substring: "" };
+    }
+    return options.suggest(before);
   };
 
   const refreshAndRender = async () => {
     const prevKey = activeSuggestions.items.map((i) => i.label).join("\0");
     activeSuggestions = await computeSuggestions();
+    if (!isVisible()) return;
     const nextKey = activeSuggestions.items.map((i) => i.label).join("\0");
     if (prevKey !== nextKey) {
       selectedSuggestion = 0;
@@ -685,107 +860,125 @@ export async function readInteractivePrompt(
     return true;
   };
 
-  return new Promise<PromptResult>((resolve) => {
-    let settled = false;
-    let keyEscapeBuf = "";
-    let escTimer: ReturnType<typeof setTimeout> | null = null;
-    // Serialize async handlers so pasted chunks & keystrokes execute in strict order
-    let queue = Promise.resolve();
+  const deliverResult = (result: PromptResult) => {
+    if (oneShot) {
+      controller.stop();
+      resolveOneShot(result);
+      return;
+    }
+    const waiter = readWaiter;
+    readWaiter = null;
+    if (waiter) {
+      waiter(result);
+    } else {
+      queued.push(result);
+    }
+  };
 
-    const wasRaw =
-      typeof (input as { isRaw?: boolean }).isRaw === "boolean"
-        ? (input as { isRaw?: boolean }).isRaw
-        : false;
-
-    const cleanup = () => {
-      if (escTimer) {
-        clearTimeout(escTimer);
-        escTimer = null;
+  const detachListeners = () => {
+    if (escTimer) {
+      clearTimeout(escTimer);
+      escTimer = null;
+    }
+    keyEscapeBuf = "";
+    input.off("data", onData);
+    input.off("end", onEnd);
+    output.off("resize", onResize);
+    if (input.isTTY) {
+      output.write(BRACKETED_PASTE_OFF);
+      if (!wasRaw) {
+        input.setRawMode?.(false);
       }
-      input.off("data", onData);
-      input.off("end", onEnd);
-      output.off("resize", onResize);
-      if (input.isTTY) {
-        output.write(BRACKETED_PASTE_OFF);
-        if (!wasRaw) {
-          input.setRawMode?.(false);
-        }
-      }
-      input.pause?.();
-    };
+    }
+    input.pause?.();
+  };
 
-    const finish = (result: PromptResult) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(result);
-    };
+  const attachListeners = () => {
+    if (input.isTTY) {
+      input.setRawMode?.(true);
+      output.write(BRACKETED_PASTE_ON);
+    }
+    input.resume?.();
+    input.on("data", onData);
+    input.on("end", onEnd);
+    output.on("resize", onResize);
+  };
 
-    const handleCompletePaste = async (rawPaste: string) => {
-      const trimmed = rawPaste.trim();
-      if (!trimmed) {
-        // An empty bracketed paste happens on macOS when the user presses Cmd+V
-        // while an image (screenshot, etc.) is on the clipboard!
-        const attached = await attachClipboardImage();
-        if (!attached) {
-          render();
-        }
-        return;
-      }
-
-      // If the pasted payload is a path to an image file (drag-and-drop / Finder copy), attach it as an image
-      const imgFromPath = await imagePathLoader(rawPaste);
-      if (imgFromPath) {
-        buf.insertImage(imgFromPath);
+  const handleCompletePaste = async (rawPaste: string) => {
+    if (!isVisible()) return;
+    const trimmed = rawPaste.trim();
+    if (!trimmed) {
+      // An empty bracketed paste happens on macOS when the user presses Cmd+V
+      // while an image (screenshot, etc.) is on the clipboard!
+      const attached = await attachClipboardImage();
+      if (!attached) {
         render();
-        return;
       }
+      return;
+    }
 
-      buf.insertPaste(rawPaste);
+    // If the pasted payload is a path to an image file (drag-and-drop / Finder copy), attach it as an image
+    const imgFromPath = await imagePathLoader(rawPaste);
+    if (!isVisible()) return;
+    if (imgFromPath) {
+      buf.insertImage(imgFromPath);
       render();
-    };
+      return;
+    }
 
-    const handleTab = async () => {
-      // When live slash suggestions are active and visible, Tab completes the highlighted item
-      if (
-        options.suggest &&
-        !previewHidden &&
-        activeSuggestions.items.length > 0
-      ) {
-        const chosen =
-          activeSuggestions.items[selectedSuggestion] ??
-          activeSuggestions.items[0];
-        buf.replaceBeforeCursor(activeSuggestions.substring, chosen.insertText);
-        await refreshAndRender();
-        return;
-      }
+    buf.insertPaste(rawPaste);
+    render();
+  };
 
-      if (!options.completer) return;
-      const before = buf.getTextBeforeCursor();
-      const [candidates, substring] = await options.completer(before);
-      if (candidates.length === 0) return;
-      if (candidates.length === 1) {
-        buf.replaceBeforeCursor(substring, candidates[0]);
-        await refreshAndRender();
-        return;
-      }
-      // Multiple candidates: apply longest common prefix if longer than substring, and list matches
-      const lcp = longestCommonPrefix(candidates);
-      if (lcp.length > substring.length) {
-        buf.replaceBeforeCursor(substring, lcp);
-      }
+  const handleTab = async () => {
+    if (!isVisible()) return;
+    // When live slash suggestions are active and visible, Tab completes the highlighted item
+    if (
+      options.suggest &&
+      !previewHidden &&
+      activeSuggestions.items.length > 0
+    ) {
+      const chosen =
+        activeSuggestions.items[selectedSuggestion] ??
+        activeSuggestions.items[0];
+      buf.replaceBeforeCursor(activeSuggestions.substring, chosen.insertText);
+      await refreshAndRender();
+      return;
+    }
+
+    if (!options.completer) return;
+    const before = buf.getTextBeforeCursor();
+    const [candidates, substring] = await options.completer(before);
+    if (!isVisible()) return;
+    if (candidates.length === 0) return;
+    if (candidates.length === 1) {
+      buf.replaceBeforeCursor(substring, candidates[0]);
+      await refreshAndRender();
+      return;
+    }
+    // Multiple candidates: apply longest common prefix if longer than substring, and list matches
+    const lcp = longestCommonPrefix(candidates);
+    if (lcp.length > substring.length) {
+      buf.replaceBeforeCursor(substring, lcp);
+    }
+    if (oneShot) {
       render({ clearPreviewOnly: true, finalize: true });
       output.write(`${candidates.join("  ")}\n`);
       await refreshAndRender();
-    };
+    } else {
+      controller.writeAbove(candidates.join("  "));
+      await refreshAndRender();
+    }
+  };
 
-    const processKeySequence = async (seq: string) => {
-      if (settled) return;
+  const processKeySequence = async (seq: string) => {
+    if (!isVisible()) return;
 
-      // Ctrl+C
-      if (seq === "\x03") {
+    // Ctrl+C
+    if (seq === "\x03") {
+      if (oneShot) {
         render({ clearPreviewOnly: true, finalize: true });
-        finish({
+        deliverResult({
           text: "",
           images: [],
           hadContent: !buf.isEmpty(),
@@ -793,353 +986,560 @@ export async function readInteractivePrompt(
         });
         return;
       }
-
-      // Escape key -> dismiss live autocomplete preview if open
-      if (seq === "\x1b") {
-        if (!previewHidden && activeSuggestions.items.length > 0) {
-          previewHidden = true;
-          render();
-        }
+      if (!buf.isEmpty()) {
+        resetDraft();
+        render();
         return;
       }
+      if (turnActive) {
+        options.onCancel?.();
+        return;
+      }
+      deliverResult({
+        text: "",
+        images: [],
+        hadContent: false,
+        cancelled: true,
+      });
+      return;
+    }
 
-      // Ctrl+D on empty buffer -> EOF
-      if (seq === "\x04") {
-        if (buf.isEmpty()) {
+    // Escape key -> dismiss live autocomplete preview if open
+    if (seq === "\x1b") {
+      if (!previewHidden && activeSuggestions.items.length > 0) {
+        previewHidden = true;
+        render();
+      }
+      return;
+    }
+
+    // Ctrl+D on empty buffer -> EOF
+    if (seq === "\x04") {
+      if (buf.isEmpty()) {
+        if (oneShot) {
           render({ clearPreviewOnly: true, finalize: true });
-          finish({ text: "", images: [], eof: true });
+          deliverResult({ text: "", images: [], eof: true });
           return;
         }
-        if (buf.deleteForward()) await refreshAndRender();
+        if (turnActive) {
+          return;
+        }
+        options.onEof?.();
+        deliverResult({ text: "", images: [], eof: true });
         return;
       }
+      if (buf.deleteForward()) await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+V (\x16) or Ctrl+Y (\x19) -> attach image from clipboard
-      if (seq === "\x16" || seq === "\x19") {
-        const attached = await attachClipboardImage();
-        if (!attached) {
+    // Ctrl+V (\x16) or Ctrl+Y (\x19) -> attach image from clipboard
+    if (seq === "\x16" || seq === "\x19") {
+      const attached = await attachClipboardImage();
+      if (!attached) {
+        if (oneShot) {
           render({ clearPreviewOnly: true, finalize: true });
           output.write("[no image found in clipboard]\n");
           render();
+        } else {
+          controller.writeAbove("[no image found in clipboard]");
         }
-        return;
       }
+      return;
+    }
 
-      // Enter (\r or \n)
-      if (seq === "\r" || seq === "\n") {
+    // Enter (\r or \n)
+    if (seq === "\r" || seq === "\n") {
+      const { text, images } = buf.buildPayload();
+      if (oneShot) {
         render({ clearPreviewOnly: true, finalize: true });
-        const { text, images } = buf.buildPayload();
-        finish({ text, images });
+        deliverResult({ text, images });
         return;
       }
+      if (!text.trim() && images.length === 0) {
+        return;
+      }
+      if (turnActive) {
+        resetDraft();
+        const queuedResult: PromptResult = { text, images, queued: true };
+        queued.push(queuedResult);
+        render();
+        options.onQueue?.(queuedResult, queued.length);
+        return;
+      }
+      // Idle submit: print the submitted prompt above, reset draft, and keep
+      // the empty input pinned at the bottom.
+      const cols = Math.max(20, output.columns ?? 80);
+      const finalized = buildFinalizedPrompt(cols);
+      resetDraft();
+      redrawWithOutput(finalized);
+      deliverResult({ text, images });
+      return;
+    }
 
-      // Alt+Enter / Shift+Enter common escape sequences -> insert literal newline
-      if (seq === "\x1b\r" || seq === "\x1b\n" || seq === "\x1b[13;2u" || seq === "\x1b[27;2;13~") {
-        buf.insertText("\n");
-        await refreshAndRender();
-        return;
-      }
+    // Alt+Enter / Shift+Enter common escape sequences -> insert literal newline
+    if (seq === "\x1b\r" || seq === "\x1b\n" || seq === "\x1b[13;2u" || seq === "\x1b[27;2;13~") {
+      buf.insertText("\n");
+      await refreshAndRender();
+      return;
+    }
 
-      // Tab
-      if (seq === "\t") {
-        await handleTab();
-        return;
-      }
+    // Tab
+    if (seq === "\t") {
+      await handleTab();
+      return;
+    }
 
-      // Backspace / DEL
-      if (seq === "\x7f" || seq === "\x08") {
-        if (buf.backspace()) await refreshAndRender();
-        return;
-      }
+    // Backspace / DEL
+    if (seq === "\x7f" || seq === "\x08") {
+      if (buf.backspace()) await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+W or Alt+Backspace -> delete previous word / token
-      if (seq === "\x17" || seq === "\x1b\x7f" || seq === "\x1b\x08") {
-        if (buf.deleteWordBack()) await refreshAndRender();
-        return;
-      }
+    // Ctrl+W or Alt+Backspace -> delete previous word / token
+    if (seq === "\x17" || seq === "\x1b\x7f" || seq === "\x1b\x08") {
+      if (buf.deleteWordBack()) await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+U -> clear to start
-      if (seq === "\x15") {
-        buf.killToStart();
-        await refreshAndRender();
-        return;
-      }
+    // Ctrl+U -> clear to start
+    if (seq === "\x15") {
+      buf.killToStart();
+      await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+K -> clear to end
-      if (seq === "\x0b") {
-        buf.killToEnd();
-        await refreshAndRender();
-        return;
-      }
+    // Ctrl+K -> clear to end
+    if (seq === "\x0b") {
+      buf.killToEnd();
+      await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+A / Home
-      if (seq === "\x01" || seq === "\x1b[H" || seq === "\x1bOH" || seq === "\x1b[1~") {
-        buf.moveHome();
-        await refreshAndRender();
-        return;
-      }
+    // Ctrl+A / Home
+    if (seq === "\x01" || seq === "\x1b[H" || seq === "\x1bOH" || seq === "\x1b[1~") {
+      buf.moveHome();
+      await refreshAndRender();
+      return;
+    }
 
-      // Ctrl+E / End
-      if (seq === "\x05" || seq === "\x1b[F" || seq === "\x1bOF" || seq === "\x1b[4~") {
-        buf.moveEnd();
-        await refreshAndRender();
-        return;
-      }
+    // Ctrl+E / End
+    if (seq === "\x05" || seq === "\x1b[F" || seq === "\x1bOF" || seq === "\x1b[4~") {
+      buf.moveEnd();
+      await refreshAndRender();
+      return;
+    }
 
-      // Delete forward
-      if (seq === "\x1b[3~") {
-        if (buf.deleteForward()) await refreshAndRender();
-        return;
-      }
+    // Delete forward
+    if (seq === "\x1b[3~") {
+      if (buf.deleteForward()) await refreshAndRender();
+      return;
+    }
 
-      // Word left / right (Option+Arrow, Ctrl+Arrow, Meta+b/f)
-      if (
-        seq === "\x1bb" ||
-        seq === "\x1b[1;3D" ||
-        seq === "\x1b[1;5D" ||
-        seq === "\x1b[1;9D" ||
-        seq === "\x1b\x1b[D"
-      ) {
-        if (buf.moveWordLeft()) await refreshAndRender();
-        return;
-      }
-      if (
-        seq === "\x1bf" ||
-        seq === "\x1b[1;3C" ||
-        seq === "\x1b[1;5C" ||
-        seq === "\x1b[1;9C" ||
-        seq === "\x1b\x1b[C"
-      ) {
-        if (buf.moveWordRight()) await refreshAndRender();
-        return;
-      }
+    // Word left / right (Option+Arrow, Ctrl+Arrow, Meta+b/f)
+    if (
+      seq === "\x1bb" ||
+      seq === "\x1b[1;3D" ||
+      seq === "\x1b[1;5D" ||
+      seq === "\x1b[1;9D" ||
+      seq === "\x1b\x1b[D"
+    ) {
+      if (buf.moveWordLeft()) await refreshAndRender();
+      return;
+    }
+    if (
+      seq === "\x1bf" ||
+      seq === "\x1b[1;3C" ||
+      seq === "\x1b[1;5C" ||
+      seq === "\x1b[1;9C" ||
+      seq === "\x1b\x1b[C"
+    ) {
+      if (buf.moveWordRight()) await refreshAndRender();
+      return;
+    }
 
-      // Left / Right arrows
-      if (seq === "\x1b[D") {
-        if (buf.moveLeft()) await refreshAndRender();
-        return;
-      }
-      if (seq === "\x1b[C") {
-        if (buf.moveRight()) await refreshAndRender();
-        return;
-      }
+    // Left / Right arrows
+    if (seq === "\x1b[D") {
+      if (buf.moveLeft()) await refreshAndRender();
+      return;
+    }
+    if (seq === "\x1b[C") {
+      if (buf.moveRight()) await refreshAndRender();
+      return;
+    }
 
-      // Up / Down arrows -> cycle live autocomplete preview when open, otherwise history
-      if (seq === "\x1b[A") {
-        if (!previewHidden && activeSuggestions.items.length > 0) {
-          selectedSuggestion =
-            (selectedSuggestion - 1 + activeSuggestions.items.length) %
-            activeSuggestions.items.length;
-          render();
-          return;
+    // Up / Down arrows -> cycle live autocomplete preview when open, otherwise history
+    if (seq === "\x1b[A") {
+      if (!previewHidden && activeSuggestions.items.length > 0) {
+        selectedSuggestion =
+          (selectedSuggestion - 1 + activeSuggestions.items.length) %
+          activeSuggestions.items.length;
+        render();
+        return;
+      }
+      if (history.length > 0 && historyIdx > 0) {
+        if (draftBeforeHistory === null) {
+          draftBeforeHistory = buf.buildPayload().text;
         }
-        if (history.length > 0 && historyIdx > 0) {
-          if (draftBeforeHistory === null) {
-            draftBeforeHistory = buf.buildPayload().text;
-          }
-          historyIdx--;
-          buf.clear();
+        historyIdx--;
+        buf.clear();
+        buf.insertText(history[historyIdx]);
+        await refreshAndRender();
+      }
+      return;
+    }
+    if (seq === "\x1b[B") {
+      if (!previewHidden && activeSuggestions.items.length > 0) {
+        selectedSuggestion =
+          (selectedSuggestion + 1) % activeSuggestions.items.length;
+        render();
+        return;
+      }
+      if (historyIdx < history.length) {
+        historyIdx++;
+        buf.clear();
+        if (historyIdx === history.length) {
+          if (draftBeforeHistory) buf.insertText(draftBeforeHistory);
+          draftBeforeHistory = null;
+        } else {
           buf.insertText(history[historyIdx]);
-          await refreshAndRender();
         }
-        return;
+        await refreshAndRender();
       }
-      if (seq === "\x1b[B") {
-        if (!previewHidden && activeSuggestions.items.length > 0) {
-          selectedSuggestion =
-            (selectedSuggestion + 1) % activeSuggestions.items.length;
-          render();
-          return;
-        }
-        if (historyIdx < history.length) {
-          historyIdx++;
-          buf.clear();
-          if (historyIdx === history.length) {
-            if (draftBeforeHistory) buf.insertText(draftBeforeHistory);
-            draftBeforeHistory = null;
-          } else {
-            buf.insertText(history[historyIdx]);
-          }
-          await refreshAndRender();
-        }
-        return;
-      }
+      return;
+    }
 
-      // CSI u / kitty / modifyOtherKeys Enter & Paste helpers:
-      // Ctrl+V as CSI u (`\x1b[118;5u`)
-      if (seq === "\x1b[118;5u") {
-        const attached = await attachClipboardImage();
-        if (!attached) {
+    // CSI u / kitty / modifyOtherKeys Enter & Paste helpers:
+    // Ctrl+V as CSI u (`\x1b[118;5u`)
+    if (seq === "\x1b[118;5u") {
+      const attached = await attachClipboardImage();
+      if (!attached) {
+        if (oneShot) {
           output.write("\n[no image found in clipboard]\n");
           cursorRowFromTop = 0;
           render();
+        } else {
+          controller.writeAbove("[no image found in clipboard]");
         }
-        return;
       }
+      return;
+    }
 
-      // Ignore unhandled escape sequences
-      if (seq.startsWith("\x1b")) {
-        return;
-      }
+    // Ignore unhandled escape sequences
+    if (seq.startsWith("\x1b")) {
+      return;
+    }
 
-      // Printable text
-      const printable = [...seq].filter((ch) => ch >= " " || ch === "\n").join("");
-      if (printable) {
-        buf.insertText(printable);
-        await refreshAndRender();
-      }
-    };
+    // Printable text
+    const printable = [...seq].filter((ch) => ch >= " " || ch === "\n").join("");
+    if (printable) {
+      buf.insertText(printable);
+      await refreshAndRender();
+    }
+  };
 
-    const splitAndEnqueueKeys = (raw: string) => {
-      const combined = keyEscapeBuf + raw;
-      keyEscapeBuf = "";
-      if (escTimer) {
-        clearTimeout(escTimer);
-        escTimer = null;
-      }
+  const splitAndEnqueueKeys = (raw: string) => {
+    const combined = keyEscapeBuf + raw;
+    keyEscapeBuf = "";
+    if (escTimer) {
+      clearTimeout(escTimer);
+      escTimer = null;
+    }
 
-      let i = 0;
-      const tokens: string[] = [];
-      while (i < combined.length) {
-        if (combined[i] === "\x1b") {
-          const rest = combined.slice(i);
-          // Match CSI sequence \x1b[...<final> or SS3 \x1bO<char>
-          const altCsi = rest.match(/^\x1b\x1b\[[0-9;]*[A-Za-z~]/);
-          if (altCsi) {
-            tokens.push(altCsi[0]);
-            i += altCsi[0].length;
-            continue;
-          }
-          const csi = rest.match(/^\x1b\[[0-9;]*[A-Za-z~]/);
-          if (csi) {
-            tokens.push(csi[0]);
-            i += csi[0].length;
-            continue;
-          }
-          const ss3 = rest.match(/^\x1bO[A-Za-z]/);
-          if (ss3) {
-            tokens.push(ss3[0]);
-            i += ss3[0].length;
-            continue;
-          }
-          if (
-            rest.length >= 2 &&
-            (rest[1] === "\r" ||
-              rest[1] === "\n" ||
-              rest[1] === "\x7f" ||
-              rest[1] === "\x08" ||
-              rest[1] === "b" ||
-              rest[1] === "f")
-          ) {
-            tokens.push(rest.slice(0, 2));
-            i += 2;
-            continue;
-          }
-          // Could be an incomplete escape sequence at the end of chunk
-          if (
-            i === combined.length - 1 ||
-            /^\x1b\[[0-9;]*$/.test(rest) ||
-            /^\x1b\x1b(?:\[[0-9;]*)?$/.test(rest)
-          ) {
-            keyEscapeBuf = rest;
-            escTimer = setTimeout(() => {
-              const lone = keyEscapeBuf;
-              keyEscapeBuf = "";
-              if (lone) {
-                queue = queue.then(() => processKeySequence(lone));
-              }
-            }, 25);
-            break;
-          }
-          tokens.push(combined[i]);
+    let i = 0;
+    const tokens: string[] = [];
+    while (i < combined.length) {
+      if (combined[i] === "\x1b") {
+        const rest = combined.slice(i);
+        // Match CSI sequence \x1b[...<final> or SS3 \x1bO<char>
+        const altCsi = rest.match(/^\x1b\x1b\[[0-9;]*[A-Za-z~]/);
+        if (altCsi) {
+          tokens.push(altCsi[0]);
+          i += altCsi[0].length;
+          continue;
+        }
+        const csi = rest.match(/^\x1b\[[0-9;]*[A-Za-z~]/);
+        if (csi) {
+          tokens.push(csi[0]);
+          i += csi[0].length;
+          continue;
+        }
+        const ss3 = rest.match(/^\x1bO[A-Za-z]/);
+        if (ss3) {
+          tokens.push(ss3[0]);
+          i += ss3[0].length;
+          continue;
+        }
+        if (
+          rest.length >= 2 &&
+          (rest[1] === "\r" ||
+            rest[1] === "\n" ||
+            rest[1] === "\x7f" ||
+            rest[1] === "\x08" ||
+            rest[1] === "b" ||
+            rest[1] === "f")
+        ) {
+          tokens.push(rest.slice(0, 2));
+          i += 2;
+          continue;
+        }
+        // Could be an incomplete escape sequence at the end of chunk
+        if (
+          i === combined.length - 1 ||
+          /^\x1b\[[0-9;]*$/.test(rest) ||
+          /^\x1b\x1b(?:\[[0-9;]*)?$/.test(rest)
+        ) {
+          keyEscapeBuf = rest;
+          escTimer = setTimeout(() => {
+            const lone = keyEscapeBuf;
+            keyEscapeBuf = "";
+            if (lone) {
+              enqueue(() => processKeySequence(lone));
+            }
+          }, 25);
+          break;
+        }
+        tokens.push(combined[i]);
+        i += 1;
+      } else {
+        // Group consecutive regular printable chars, keep control chars individual
+        const ch = combined[i];
+        if (ch < " " || ch === "\x7f") {
+          tokens.push(ch);
           i += 1;
         } else {
-          // Group consecutive regular printable chars, keep control chars individual
-          const ch = combined[i];
-          if (ch < " " || ch === "\x7f") {
-            tokens.push(ch);
-            i += 1;
-          } else {
-            let j = i + 1;
-            while (j < combined.length && combined[j] >= " " && combined[j] !== "\x7f") {
-              j++;
-            }
-            tokens.push(combined.slice(i, j));
-            i = j;
+          let j = i + 1;
+          while (j < combined.length && combined[j] >= " " && combined[j] !== "\x7f") {
+            j++;
           }
+          tokens.push(combined.slice(i, j));
+          i = j;
         }
       }
+    }
 
-      for (const tok of tokens) {
-        queue = queue.then(() => processKeySequence(tok));
+    for (const tok of tokens) {
+      enqueue(() => processKeySequence(tok));
+    }
+  };
+
+  const onData = (chunk: Buffer | string) => {
+    const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    // Handle a standalone Escape keypress cleanly (so Esc dismisses autocomplete preview)
+    if (str === "\x1b" && !parser.isInPaste()) {
+      if (keyEscapeBuf) {
+        splitAndEnqueueKeys("");
       }
-    };
-
-    const onData = (chunk: Buffer | string) => {
-      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-      // Handle a standalone Escape keypress cleanly (so Esc dismisses autocomplete preview)
-      if (str === "\x1b" && !parser.isInPaste()) {
-        if (keyEscapeBuf) {
-          splitAndEnqueueKeys("");
+      keyEscapeBuf = "\x1b";
+      escTimer = setTimeout(() => {
+        const lone = keyEscapeBuf;
+        keyEscapeBuf = "";
+        if (lone) {
+          enqueue(() => processKeySequence(lone));
         }
-        keyEscapeBuf = "\x1b";
-        escTimer = setTimeout(() => {
-          const lone = keyEscapeBuf;
-          keyEscapeBuf = "";
-          if (lone) {
-            queue = queue.then(() => processKeySequence(lone));
-          }
-        }, 25);
+      }, 25);
+      return;
+    }
+    const events = parser.feed(str);
+
+    for (const ev of events) {
+      if (ev.type === "paste") {
+        pasteAccumulator += ev.data;
+        if (!parser.isInPaste()) {
+          const fullPaste = pasteAccumulator;
+          pasteAccumulator = "";
+          enqueue(() => handleCompletePaste(fullPaste));
+        }
+      } else {
+        splitAndEnqueueKeys(ev.data);
+      }
+    }
+  };
+
+  const onEnd = () => {
+    for (const ev of parser.flush()) {
+      if (ev.type === "paste") {
+        pasteAccumulator += ev.data;
+      }
+    }
+    if (pasteAccumulator) {
+      const payload = pasteAccumulator;
+      pasteAccumulator = "";
+      enqueue(async () => {
+        await handleCompletePaste(payload);
+        const { text, images } = buf.buildPayload();
+        options.onEof?.();
+        deliverResult({ text, images, eof: true });
+      });
+    } else {
+      enqueue(() => {
+        const { text, images } = buf.buildPayload();
+        options.onEof?.();
+        deliverResult({ text, images, eof: true });
+      });
+    }
+  };
+
+  const controller: InteractivePrompt = {
+    start() {
+      if (started || stopped) return;
+      started = true;
+      wasRaw = typeof input.isRaw === "boolean" ? input.isRaw : false;
+      attachListeners();
+      render();
+    },
+
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      if (started && suspendDepth === 0) {
+        if (!oneShot && (rendered || transientRows > 0)) {
+          output.write(buildEraseAll());
+        }
+        detachListeners();
+      }
+      started = false;
+      liveStatus = null;
+      partialLine = "";
+      queued.length = 0;
+      const waiter = readWaiter;
+      readWaiter = null;
+      waiter?.({ text: "", images: [], eof: true });
+    },
+
+    read(): Promise<PromptResult> {
+      const next = queued.shift();
+      if (next) return Promise.resolve(next);
+      if (stopped) return Promise.resolve({ text: "", images: [], eof: true });
+      if (!started) controller.start();
+      if (readWaiter) {
+        return Promise.reject(new Error("A prompt read is already pending"));
+      }
+      return new Promise<PromptResult>((resolve) => {
+        readWaiter = resolve;
+      });
+    },
+
+    setTurnActive(active: boolean) {
+      if (turnActive === active) return;
+      turnActive = active;
+      if (isVisible()) render();
+    },
+
+    get queueLength(): number {
+      return queued.length;
+    },
+
+    clearQueued() {
+      queued.length = 0;
+      if (isVisible()) render();
+    },
+
+    write(text: string) {
+      if (!text) return;
+      liveStatus = null;
+      if (!isVisible()) {
+        output.write(text);
         return;
       }
-      const events = parser.feed(str);
+      partialLine += text;
+      const lastNewline = partialLine.lastIndexOf("\n");
+      let committed = "";
+      if (lastNewline !== -1) {
+        committed = partialLine.slice(0, lastNewline + 1);
+        partialLine = partialLine.slice(lastNewline + 1);
+      }
+      redrawWithOutput(committed);
+    },
 
-      for (const ev of events) {
-        if (ev.type === "paste") {
-          pasteAccumulator += ev.data;
-          if (!parser.isInPaste()) {
-            const fullPaste = pasteAccumulator;
-            pasteAccumulator = "";
-            queue = queue.then(() => handleCompletePaste(fullPaste));
-          }
-        } else {
-          splitAndEnqueueKeys(ev.data);
+    writeAbove(text: string) {
+      const normalized = text.endsWith("\n") ? text : `${text}\n`;
+      if (!isVisible()) {
+        if (partialLine) {
+          output.write(`${partialLine}\n`);
+          partialLine = "";
         }
+        output.write(normalized);
+        return;
       }
-    };
+      let committed = "";
+      if (partialLine) {
+        committed += `${partialLine}\n`;
+        partialLine = "";
+      }
+      committed += normalized;
+      redrawWithOutput(committed);
+    },
 
-    const onEnd = () => {
-      for (const ev of parser.flush()) {
-        if (ev.type === "paste") {
-          pasteAccumulator += ev.data;
+    writeStatus(text: string) {
+      const normalized = text.replace(/\r\x1b\[2K/g, "").replace(/\r/g, "");
+      if (!normalized) {
+        controller.clearStatus();
+        return;
+      }
+      liveStatus = normalized;
+      if (!isVisible()) return;
+      let committed = "";
+      if (partialLine) {
+        committed = `${partialLine}\n`;
+        partialLine = "";
+      }
+      redrawWithOutput(committed);
+    },
+
+    clearStatus() {
+      if (liveStatus === null) return;
+      liveStatus = null;
+      if (!isVisible()) return;
+      redrawWithOutput("");
+    },
+
+    flush() {
+      if (!partialLine) return;
+      const committed = `${partialLine}\n`;
+      partialLine = "";
+      redrawWithOutput(committed);
+    },
+
+    refresh() {
+      if (isVisible()) render();
+    },
+
+    clearScreen() {
+      controller.flush();
+      if (!isVisible()) {
+        output.write("\x1b[2J\x1b[3J\x1b[H");
+        return;
+      }
+      rendered = false;
+      cursorRowFromTop = 0;
+      transientRows = 0;
+      output.write("\x1b[2J\x1b[3J\x1b[H");
+      redrawWithOutput("");
+    },
+
+    suspend() {
+      if (stopped) return;
+      if (suspendDepth === 0 && started) {
+        controller.flush();
+        if (rendered || transientRows > 0) {
+          output.write(buildEraseAll());
         }
+        detachListeners();
       }
-      if (pasteAccumulator) {
-        const payload = pasteAccumulator;
-        pasteAccumulator = "";
-        queue = queue.then(async () => {
-          await handleCompletePaste(payload);
-          const { text, images } = buf.buildPayload();
-          finish({ text, images, eof: true });
-        });
-      } else {
-        queue = queue.then(() => {
-          const { text, images } = buf.buildPayload();
-          finish({ text, images, eof: true });
-        });
-      }
-    };
+      suspendDepth++;
+    },
 
-    if (input.isTTY) {
-      input.setRawMode?.(true);
-      output.write(BRACKETED_PASTE_ON);
-    }
-    input.resume?.();
-    render();
-    input.on("data", onData);
-    input.on("end", onEnd);
-    output.on("resize", onResize);
-  });
+    resume() {
+      if (stopped || suspendDepth === 0) return;
+      suspendDepth--;
+      if (suspendDepth === 0 && started) {
+        attachListeners();
+        redrawWithOutput("");
+      }
+    },
+  };
+
+  return { controller, oneShotPromise };
 }
 
 function longestCommonPrefix(strings: string[]): string {
@@ -1152,165 +1552,4 @@ function longestCommonPrefix(strings: string[]): string {
     }
   }
   return prefix;
-}
-
-export interface TurnInputQueueOptions {
-  input?: NodeJS.ReadableStream & {
-    isTTY?: boolean;
-    isRaw?: boolean;
-    setRawMode?: (mode: boolean) => void;
-    resume?: () => void;
-    pause?: () => void;
-  };
-  onEnqueue?: (message: string, queueLength: number) => void;
-  onCancel?: () => void;
-}
-
-/**
- * Captures user keystrokes in raw mode while the agent is actively working so
- * the user can type and press Enter to queue follow-up messages. Can be paused
- * cleanly whenever an interactive approval or memory-scope prompt needs stdin.
- */
-export class TurnInputQueue {
-  private readonly input: NonNullable<TurnInputQueueOptions["input"]>;
-  private readonly onEnqueue?: (message: string, queueLength: number) => void;
-  private readonly onCancel?: () => void;
-  private readonly parser = new BracketedPasteStreamParser();
-  private readonly pending: string[] = [];
-  private draft = "";
-  private active = false;
-  private paused = false;
-  private wasRaw = false;
-
-  constructor(options: TurnInputQueueOptions = {}) {
-    this.input = options.input ?? process.stdin;
-    this.onEnqueue = options.onEnqueue;
-    this.onCancel = options.onCancel;
-  }
-
-  get length(): number {
-    return this.pending.length;
-  }
-
-  getDraft(): string {
-    return this.draft;
-  }
-
-  shift(): string | undefined {
-    return this.pending.shift();
-  }
-
-  clear(): void {
-    this.pending.length = 0;
-    this.draft = "";
-  }
-
-  start(): void {
-    if (this.active) return;
-    this.active = true;
-    this.paused = false;
-    this.wasRaw = Boolean(this.input.isRaw);
-    if (this.input.isTTY) {
-      this.input.setRawMode?.(true);
-    }
-    this.input.resume?.();
-    this.input.on("data", this.onData);
-  }
-
-  pause(): void {
-    if (!this.active || this.paused) return;
-    this.paused = true;
-    this.input.off("data", this.onData);
-    if (this.input.isTTY && !this.wasRaw) {
-      this.input.setRawMode?.(false);
-    }
-  }
-
-  resume(): void {
-    if (!this.active || !this.paused) return;
-    this.paused = false;
-    if (this.input.isTTY) {
-      this.input.setRawMode?.(true);
-    }
-    this.input.resume?.();
-    this.input.on("data", this.onData);
-  }
-
-  stop(): void {
-    if (!this.active) return;
-    this.active = false;
-    this.paused = false;
-    this.input.off("data", this.onData);
-    if (this.input.isTTY && !this.wasRaw) {
-      this.input.setRawMode?.(false);
-    }
-    this.input.pause?.();
-  }
-
-  private readonly onData = (chunk: Buffer | string): void => {
-    const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    const events = this.parser.feed(str);
-
-    for (const ev of events) {
-      if (ev.type === "paste") {
-        this.draft += normalizePastedText(ev.data);
-        continue;
-      }
-
-      const data = ev.data;
-      let i = 0;
-      while (i < data.length) {
-        const ch = data[i];
-        if (ch === "\x03") {
-          this.draft = "";
-          this.onCancel?.();
-          i++;
-          continue;
-        }
-        if (ch === "\r" || ch === "\n") {
-          const msg = this.draft.trim();
-          this.draft = "";
-          if (msg) {
-            this.pending.push(msg);
-            this.onEnqueue?.(msg, this.pending.length);
-          }
-          i++;
-          continue;
-        }
-        if (ch === "\x7f" || ch === "\x08") {
-          if (this.draft.length > 0) {
-            const chars = [...this.draft];
-            chars.pop();
-            this.draft = chars.join("");
-          }
-          i++;
-          continue;
-        }
-        if (ch === "\x15") {
-          this.draft = "";
-          i++;
-          continue;
-        }
-        if (ch === "\x1b") {
-          const rest = data.slice(i);
-          const csi = rest.match(/^\x1b\x1b?\[[0-9;]*[A-Za-z~]/);
-          if (csi) {
-            i += csi[0].length;
-            continue;
-          }
-          const ss3 = rest.match(/^\x1bO[A-Za-z]/);
-          if (ss3) {
-            i += ss3[0].length;
-            continue;
-          }
-          i += rest.length >= 2 ? 2 : 1;
-          continue;
-        }
-        if (ch >= " ") {
-          this.draft += ch;
-        }
-        i++;
-      }
-    }
-  };
 }

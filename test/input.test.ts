@@ -4,17 +4,54 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
+import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
+import { Agent } from "../src/core/agent.ts";
+import { SafetyEvaluator } from "../src/core/safety.ts";
+import { SlashCommandRegistry } from "../src/commands/registry.ts";
 import { OpenAICompatibleProvider } from "../src/providers/openrouter.ts";
-import { deriveSessionTitle } from "../src/core/session.ts";
+import { SessionStore, deriveSessionTitle } from "../src/core/session.ts";
+import type {
+  CompletionRequest,
+  CompletionResponse,
+  Provider,
+  StreamCallbacks,
+} from "../src/providers/types.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 import { tryLoadImageFromPastedPath, unquoteShellPath } from "../src/ui/clipboard.ts";
 import {
   BRACKETED_PASTE_OFF,
   BRACKETED_PASTE_ON,
   BracketedPasteStreamParser,
   PromptBuffer,
-  TurnInputQueue,
+  createInteractivePrompt,
   readInteractivePrompt,
+  type PromptInput,
+  type PromptOutput,
 } from "../src/ui/input.ts";
+import { runInteractive } from "../src/ui/terminal.ts";
+
+function waitForOutput(
+  chunks: string[],
+  output: PassThrough,
+  needle: string,
+  timeoutMs = 2000,
+): Promise<void> {
+  if (chunks.join("").includes(needle)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      output.off("data", onData);
+      reject(new Error(`Timed out waiting for output containing ${JSON.stringify(needle)}`));
+    }, timeoutMs);
+    const onData = () => {
+      if (chunks.join("").includes(needle)) {
+        clearTimeout(timer);
+        output.off("data", onData);
+        resolve();
+      }
+    };
+    output.on("data", onData);
+  });
+}
 
 describe("bracketed paste & image attachments", () => {
   it("parses bracketed paste sequences split across chunks", () => {
@@ -414,52 +451,496 @@ describe("bracketed paste & image attachments", () => {
     }
   });
 
-  it("queues messages typed during an active turn and supports pause/resume and Ctrl+C cancel", () => {
-    const input = new PassThrough() as PassThrough & {
-      isTTY?: boolean;
-      setRawMode?: (mode: boolean) => void;
-    };
+  it("keeps a pinned bottom prompt alive across streamed output, status updates, and queued turns", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
     input.isTTY = true;
-    input.setRawMode = () => {};
+    const rawModes: boolean[] = [];
+    input.setRawMode = (mode) => {
+      input.isRaw = mode;
+      rawModes.push(mode);
+    };
+
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
 
     const queued: string[] = [];
-    let cancelled = 0;
-    const queue = new TurnInputQueue({
+    let onQueueHit: (() => void) | null = null;
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
       input,
-      onEnqueue: (msg) => queued.push(msg),
-      onCancel: () => {
-        cancelled++;
+      output,
+      color: false,
+      border: true,
+      footer: () => `footer (${prompt.queueLength} queued)`,
+      onQueue: (res) => {
+        queued.push(res.text);
+        onQueueHit?.();
       },
     });
 
-    queue.start();
-    input.write("first follow-up\r");
-    input.write("second\x7fd follow-up\r");
-    assert.deepEqual(queued, ["first follow-up", "second follow-up"]);
+    prompt.start();
+    const firstRead = prompt.read();
+    input.write("first message\r");
+    const first = await firstRead;
+    assert.equal(first.text, "first message");
+    assert.equal(first.queued, undefined);
 
-    // While paused (e.g. during approval prompt), input is consumed by the prompt, not the queue
-    queue.pause();
-    const promptChunks: string[] = [];
-    const onPromptData = (c: Buffer) => promptChunks.push(c.toString("utf8"));
-    input.on("data", onPromptData);
+    // Enter active turn: user starts typing a draft while output & status arrive
+    prompt.setTurnActive(true);
+    chunks.length = 0;
+    input.write("draft");
+    await waitForOutput(chunks, output, "› draft");
+
+    chunks.length = 0;
+    prompt.writeStatus("⠋ Thinking...");
+    prompt.clearStatus();
+    prompt.write("streamed ");
+    prompt.write("line\n");
+    prompt.writeAbove("tool summary");
+
+    const rendered = chunks.join("");
+    assert.ok(rendered.includes("streamed line\n"));
+    assert.ok(rendered.includes("tool summary\n"));
+    assert.ok(rendered.includes("› draft"));
+    assert.ok(
+      rendered.indexOf("tool summary") < rendered.lastIndexOf("› draft"),
+      "Expected pinned draft to be redrawn beneath new output",
+    );
+
+    // Pressing Enter during an active turn queues the message and clears the draft
+    const queuedPromise = new Promise<void>((resolve) => {
+      onQueueHit = resolve;
+    });
+    input.write(" queued\r");
+    await queuedPromise;
+    assert.deepEqual(queued, ["draft queued"]);
+    assert.equal(prompt.queueLength, 1);
+
+    // User immediately starts typing a third draft while queued message is still pending
+    chunks.length = 0;
+    input.write("third");
+    await waitForOutput(chunks, output, "› third");
+
+    // Next read() drains the queued message without touching the live third draft
+    const second = await prompt.read();
+    assert.equal(second.text, "draft queued");
+    assert.equal(second.queued, true);
+    assert.equal(prompt.queueLength, 0);
+
+    // Turn finishes; pressing Enter submits the preserved third draft
+    prompt.setTurnActive(false);
+    const thirdRead = prompt.read();
+    input.write(" message\r");
+    const third = await thirdRead;
+    assert.equal(third.text, "third message");
+
+    prompt.stop();
+    assert.equal(input.listenerCount("data"), 0);
+    assert.equal(rawModes.at(-1), false);
+    assert.ok(chunks.join("").includes(BRACKETED_PASTE_OFF));
+  });
+
+  it("preserves multiline pastes and image attachments in queued messages", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+
+    let resolveQueued!: () => void;
+    const queuedPromise = new Promise<void>((resolve) => {
+      resolveQueued = resolve;
+    });
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      clipboardImageReader: async () => ({
+        mimeType: "image/png",
+        base64: "AQID",
+        label: "shot.png",
+      }),
+      onQueue: () => resolveQueued(),
+    });
+
+    prompt.start();
+    prompt.setTurnActive(true);
+    input.write("check this \x1b[200~line1\nline2\x1b[201~ \x16\r");
+    await queuedPromise;
+
+    assert.equal(prompt.queueLength, 1);
+    const res = await prompt.read();
+    assert.equal(res.text, "check this line1\nline2 ");
+    assert.equal(res.images.length, 1);
+    assert.equal(res.images[0].base64, "AQID");
+    assert.equal(res.queued, true);
+    prompt.stop();
+  });
+
+  it("suspends and resumes stdin cleanly without losing the user's draft", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    const rawModes: boolean[] = [];
+    input.setRawMode = (mode) => {
+      input.isRaw = mode;
+      rawModes.push(mode);
+    };
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+    });
+
+    prompt.start();
+    chunks.length = 0;
+    input.write("unsent draft");
+    await waitForOutput(chunks, output, "› unsent draft");
+
+    prompt.suspend();
+    assert.equal(input.listenerCount("data"), 0);
+    assert.equal(rawModes.at(-1), false);
+
+    // Competing modal listener consumes approval input while suspended
+    const modalChunks: string[] = [];
+    const onModal = (c: Buffer) => modalChunks.push(c.toString("utf8"));
+    input.on("data", onModal);
+    input.resume();
     input.write("y\r");
-    input.off("data", onPromptData);
-    assert.deepEqual(promptChunks, ["y\r"]);
-    assert.deepEqual(queued, ["first follow-up", "second follow-up"]);
+    input.off("data", onModal);
+    assert.deepEqual(modalChunks, ["y\r"]);
 
-    queue.resume();
-    input.write("third\r");
-    assert.deepEqual(queued, ["first follow-up", "second follow-up", "third"]);
+    prompt.resume();
+    assert.equal(input.listenerCount("data"), 1);
+    assert.equal(rawModes.at(-1), true);
 
-    // Ctrl+C cancels active turn
+    const readPromise = prompt.read();
+    input.write("!\r");
+    const res = await readPromise;
+    assert.equal(res.text, "unsent draft!");
+    prompt.stop();
+  });
+
+  it("clears non-empty draft on Ctrl+C before cancelling an active turn or exiting", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    let cancelCount = 0;
+    let resolveCancel!: () => void;
+    const cancelPromise = new Promise<void>((resolve) => {
+      resolveCancel = resolve;
+    });
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      onCancel: () => {
+        cancelCount++;
+        resolveCancel();
+      },
+    });
+
+    prompt.start();
+    prompt.setTurnActive(true);
+
+    // First Ctrl+C clears non-empty draft without cancelling turn
+    chunks.length = 0;
+    input.write("partial\x03");
+    await waitForOutput(chunks, output, "› partial");
+    // Second Ctrl+C on now-empty buffer cancels active turn
     input.write("\x03");
-    assert.equal(cancelled, 1);
+    await cancelPromise;
+    assert.equal(cancelCount, 1);
 
-    assert.equal(queue.shift(), "first follow-up");
-    assert.equal(queue.shift(), "second follow-up");
-    assert.equal(queue.shift(), "third");
-    assert.equal(queue.shift(), undefined);
+    // When idle and empty, Ctrl+C resolves read() with cancelled: true
+    prompt.setTurnActive(false);
+    const readPromise = prompt.read();
+    input.write("\x03");
+    const res = await readPromise;
+    assert.equal(res.cancelled, true);
+    assert.equal(res.hadContent, false);
+    prompt.stop();
+  });
 
-    queue.stop();
+  it("runs queued messages in order after an active turn finishes in runInteractive", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mcp-interactive-test-"));
+    try {
+      const seenPrompts: string[] = [];
+      let releaseFirstTurn!: () => void;
+      const firstTurnStarted = new Promise<void>((resolve) => {
+        releaseFirstTurn = resolve;
+      });
+      let finishFirstTurn!: () => void;
+      const firstTurnGate = new Promise<void>((resolve) => {
+        finishFirstTurn = resolve;
+      });
+      let releaseSecondTurn!: () => void;
+      const secondTurnDone = new Promise<void>((resolve) => {
+        releaseSecondTurn = resolve;
+      });
+      let releaseThirdTurn!: () => void;
+      const thirdTurnDone = new Promise<void>((resolve) => {
+        releaseThirdTurn = resolve;
+      });
+
+      const provider: Provider = {
+        name: "stub",
+        async complete(
+          req: CompletionRequest,
+          cb?: StreamCallbacks,
+        ): Promise<CompletionResponse> {
+          const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+          const promptText = lastUser?.content ?? "";
+          seenPrompts.push(promptText);
+          if (seenPrompts.length === 1) {
+            cb?.onTextDelta?.("working on first...\n");
+            releaseFirstTurn();
+            await firstTurnGate;
+            cb?.onTextDelta?.("done first\n");
+          } else {
+            cb?.onTextDelta?.(`echo: ${promptText}\n`);
+            if (seenPrompts.length === 2) releaseSecondTurn();
+            if (seenPrompts.length === 3) releaseThirdTurn();
+          }
+          return {
+            content: `reply:${promptText}`,
+            toolCalls: [],
+          };
+        },
+      };
+
+      const agent = new Agent({
+        provider,
+        model: "stub-model",
+        tools: new ToolRegistry(),
+        context: {
+          agentsDir: dir,
+          cwd: dir,
+          settings: { ...DEFAULT_SETTINGS },
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        safety: new SafetyEvaluator({
+          provider,
+          model: "stub-model",
+          confidenceThreshold: 0.85,
+          enabled: false,
+        }),
+      });
+
+      const sessionStore = new SessionStore({ mcpDir: dir });
+      const session = sessionStore.create({
+        cwd: dir,
+        provider: "stub",
+        model: "stub-model",
+      });
+
+      const input = new PassThrough() as PassThrough & PromptInput;
+      input.isTTY = true;
+      input.setRawMode = () => {};
+      const chunks: string[] = [];
+      const output = new PassThrough() as PassThrough & PromptOutput;
+      output.columns = 160;
+      output.isTTY = true;
+      output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+      const replPromise = runInteractive(agent, {
+        commands: new SlashCommandRegistry(),
+        sessionStore,
+        session,
+        resumed: false,
+        mcpServerCount: 0,
+        raw: true,
+        input,
+        output,
+        skipBanner: true,
+      });
+
+      // Wait for initial prompt to render, then submit first message
+      await waitForOutput(chunks, output, "› ");
+      input.write("first turn\r");
+      await firstTurnStarted;
+
+      // Queue second message mid-turn and start typing a third draft
+      input.write("queued second\r");
+      await waitForOutput(chunks, output, "[queued #1: queued second]");
+      assert.deepEqual(seenPrompts, ["first turn"]);
+
+      input.write("third");
+      await waitForOutput(chunks, output, "› third");
+
+      // Release first turn; queued second should execute automatically while "third" stays in draft
+      finishFirstTurn();
+      await secondTurnDone;
+      await waitForOutput(chunks, output, "echo: queued second");
+      assert.deepEqual(seenPrompts, ["first turn", "queued second"]);
+
+      // Finish typing and submit the preserved third draft, then exit with Ctrl+D
+      input.write(" turn\r");
+      await thirdTurnDone;
+      await waitForOutput(chunks, output, "echo: third turn");
+      assert.deepEqual(seenPrompts, ["first turn", "queued second", "third turn"]);
+
+      // Wait for REPL to return to idle (footer drops "enter to queue") before sending Ctrl+D
+      const idleChunks: string[] = [];
+      const onIdleChunk = (c: Buffer) => idleChunks.push(c.toString("utf8"));
+      output.on("data", onIdleChunk);
+      await waitForOutput(idleChunks, output, "stub:stub-model (default)\x1b[");
+      output.off("data", onIdleChunk);
+      input.write("\x04");
+      const reloadId = await replPromise;
+      assert.equal(reloadId, null);
+      assert.equal(input.listenerCount("data"), 0);
+
+      const rendered = chunks.join("");
+      assert.ok(rendered.includes("[queued #1: queued second]"));
+      assert.ok(rendered.includes("echo: queued second"));
+      assert.ok(rendered.includes("echo: third turn"));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("flushes active partial lines before erasing on suspend and pauses stdin", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      border: true,
+    });
+
+    prompt.start();
+    chunks.length = 0;
+    input.write("my draft");
+    await waitForOutput(chunks, output, "› my draft");
+    prompt.write("streaming");
+    chunks.length = 0;
+
+    prompt.suspend();
+    assert.equal(input.isPaused(), true);
+    const suspendOut = chunks.join("");
+    const eraseIdx = suspendOut.indexOf("\x1b[J");
+    const flushIdx = suspendOut.indexOf("streaming\n");
+    assert.ok(eraseIdx !== -1 && flushIdx !== -1, `Expected erase and flushed line, got: ${JSON.stringify(suspendOut)}`);
+    assert.ok(
+      eraseIdx < flushIdx,
+      `Expected prompt erase before flushing partial line, got: ${JSON.stringify(suspendOut)}`,
+    );
+
+    prompt.resume();
+    assert.equal(input.isPaused(), false);
+    const readPromise = prompt.read();
+    input.write("!\r");
+    assert.equal((await readPromise).text, "my draft!");
+    prompt.stop();
+  });
+
+  it("recovers input processing after an async callback rejects", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+
+    let shouldThrow = true;
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      suggest: async () => {
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error("boom");
+        }
+        return { items: [], substring: "" };
+      },
+    });
+
+    prompt.start();
+    const readPromise = prompt.read();
+    input.write("/help");
+    input.write("\r");
+    const res = await readPromise;
+    assert.equal(res.text, "/help");
+    prompt.stop();
+  });
+
+  it("updates footer queueLength before rendering on queued Enter and clears stale liveStatus on write", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    let queuedResolve!: () => void;
+    const queuedDone = new Promise<void>((resolve) => {
+      queuedResolve = resolve;
+    });
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      border: true,
+      footer: () => `queued=${prompt.queueLength}`,
+      onQueue: () => queuedResolve(),
+    });
+
+    prompt.start();
+    prompt.setTurnActive(true);
+    prompt.writeStatus("⠋ Thinking...");
+    prompt.write("hello ");
+    chunks.length = 0;
+    prompt.write("world\n");
+    assert.ok(
+      !chunks.join("").includes("⠋ Thinking..."),
+      `Stale liveStatus resurfaced after newline: ${JSON.stringify(chunks.join(""))}`,
+    );
+
+    chunks.length = 0;
+    input.write("next msg\r");
+    await queuedDone;
+    assert.ok(
+      chunks.join("").includes("queued=1"),
+      `Expected footer to show queued=1 without relying on onQueue writeAbove, got: ${JSON.stringify(chunks.join(""))}`,
+    );
+    prompt.stop();
   });
 });
