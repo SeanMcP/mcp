@@ -111,4 +111,31 @@ describe("built-in tools", () => {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it("stops a timed-out command and the processes it started", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    try {
+      const started = Date.now();
+      const res = await bashTool.execute(
+        { command: "(sleep 5); echo never", timeoutMs: 1000 },
+        { cwd, skills: [] },
+      );
+      assert.ok(Date.now() - started < 3000, "should not wait for the child to finish");
+      assert.equal(res.isError, true);
+      assert.match(res.output, /timed out/);
+      assert.doesNotMatch(res.output, /never/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the start and end of very long command output", async () => {
+    const res = await bashTool.execute(
+      { command: "awk 'BEGIN { for (i = 1; i <= 1000000; i++) print i }'" },
+      { cwd: tmpdir(), skills: [] },
+    );
+    assert.match(res.output, /^1\n2\n3\n/);
+    assert.match(res.output, /\[truncated \d+ chars\]/);
+    assert.match(res.output, /999999\n1000000\n\[exit code: 0\]$/);
+  });
 });

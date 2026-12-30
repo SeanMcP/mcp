@@ -75,6 +75,36 @@ function truncateOutput(text: string, limit = MAX_OUTPUT_CHARS): string {
   return `${text.slice(0, half)}\n\n... [truncated ${text.length - limit} chars] ...\n\n${text.slice(-half)}`;
 }
 
+/** Keeps the first and last `limit / 2` chars of a stream, so memory stays bounded. */
+class HeadTailBuffer {
+  private head = "";
+  private tail = "";
+  private dropped = 0;
+  private readonly half: number;
+
+  constructor(limit: number) {
+    this.half = Math.floor(limit / 2);
+  }
+
+  append(text: string): void {
+    if (this.head.length < this.half) {
+      const room = this.half - this.head.length;
+      this.head += text.slice(0, room);
+      text = text.slice(room);
+    }
+    this.tail += text;
+    if (this.tail.length > this.half) {
+      this.dropped += this.tail.length - this.half;
+      this.tail = this.tail.slice(-this.half);
+    }
+  }
+
+  toString(): string {
+    if (this.dropped === 0) return this.head + this.tail;
+    return `${this.head}\n\n... [truncated ${this.dropped} chars] ...\n\n${this.tail}`;
+  }
+}
+
 function globToRegExp(pattern: string): RegExp {
   let regex = "^";
   let i = 0;
@@ -331,53 +361,62 @@ export const bashTool: Tool = {
     const timeoutMs = Math.max(1000, Number(args.timeoutMs ?? 60_000));
 
     return new Promise((resolvePromise) => {
+      // Own process group, so a kill reaches every process the command started
       const child = spawn(command, {
         cwd: ctx.cwd,
         shell: true,
         env: process.env,
+        detached: true,
       });
 
-      let stdout = "";
-      let stderr = "";
+      const stdout = new HeadTailBuffer(MAX_OUTPUT_CHARS);
+      const stderr = new HeadTailBuffer(MAX_OUTPUT_CHARS);
       let timedOut = false;
+      let forceKillTimer: NodeJS.Timeout | undefined;
+
+      const killGroup = (signal: NodeJS.Signals) => {
+        try {
+          if (child.pid) process.kill(-child.pid, signal);
+        } catch {
+          // Already exited
+        }
+      };
+      const stop = () => {
+        killGroup("SIGTERM");
+        forceKillTimer ??= setTimeout(() => killGroup("SIGKILL"), 2000);
+      };
 
       const timer = setTimeout(() => {
         timedOut = true;
-        child.kill("SIGTERM");
+        stop();
       }, timeoutMs);
+      ctx.signal?.addEventListener("abort", stop, { once: true });
 
-      const onAbort = () => {
-        child.kill("SIGTERM");
+      const finish = (result: ToolResult) => {
+        clearTimeout(timer);
+        clearTimeout(forceKillTimer);
+        ctx.signal?.removeEventListener("abort", stop);
+        resolvePromise(result);
       };
-      ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
+      child.stdout.on("data", (chunk: Buffer) => stdout.append(chunk.toString("utf8")));
+      child.stderr.on("data", (chunk: Buffer) => stderr.append(chunk.toString("utf8")));
 
       child.on("error", (err) => {
-        clearTimeout(timer);
-        ctx.signal?.removeEventListener("abort", onAbort);
-        resolvePromise({
-          output: `Failed to run command: ${err.message}`,
-          isError: true,
-        });
+        finish({ output: `Failed to run command: ${err.message}`, isError: true });
       });
 
-      child.on("close", (code) => {
-        clearTimeout(timer);
-        ctx.signal?.removeEventListener("abort", onAbort);
+      child.on("close", (code, signal) => {
+        const out = stdout.toString();
+        const err = stderr.toString();
         const parts: string[] = [];
         if (timedOut) parts.push(`[timed out after ${timeoutMs}ms]`);
-        if (stdout.trim()) parts.push(stdout.trimEnd());
-        if (stderr.trim()) parts.push(`[stderr]\n${stderr.trimEnd()}`);
-        parts.push(`[exit code: ${code ?? -1}]`);
-        resolvePromise({
+        if (out.trim()) parts.push(out.trimEnd());
+        if (err.trim()) parts.push(`[stderr]\n${err.trimEnd()}`);
+        parts.push(signal ? `[stopped by ${signal}]` : `[exit code: ${code}]`);
+        finish({
           output: truncateOutput(parts.join("\n")),
-          isError: timedOut || (code !== null && code !== 0),
+          isError: timedOut || signal !== null || code !== 0,
         });
       });
     });
