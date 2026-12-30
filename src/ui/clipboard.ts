@@ -228,3 +228,43 @@ async function readLinuxClipboardImage(): Promise<ImageAttachment | null> {
 
   return null;
 }
+
+/**
+ * Read plain text directly from the OS clipboard (used as a fallback for Ctrl+V
+ * when no image is on the clipboard).
+ */
+export async function readClipboardText(): Promise<string | null> {
+  if (process.platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync("pbpaste", [], {
+        maxBuffer: MAX_IMAGE_BYTES,
+        timeout: 2000,
+      });
+      return stdout.length > 0 ? stdout : null;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "linux") {
+    try {
+      const { stdout } = await execFileAsync("wl-paste", ["--no-newline"], {
+        maxBuffer: MAX_IMAGE_BYTES,
+        timeout: 2000,
+      });
+      if (stdout.length > 0) return stdout;
+    } catch {
+      // Fall through to xclip
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        "xclip",
+        ["-selection", "clipboard", "-o"],
+        { maxBuffer: MAX_IMAGE_BYTES, timeout: 2000 },
+      );
+      return stdout.length > 0 ? stdout : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}

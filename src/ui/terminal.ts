@@ -301,7 +301,7 @@ export function runShellEscape(command: string, cwd: string): Promise<number> {
   });
 }
 
-function createTurnHooks(
+export function createTurnHooks(
   askApproval: (prompt: string) => Promise<ApprovalDecision>,
   askMemoryScope?: (proposal: MemoryProposal) => Promise<MemoryScopeDecision>,
   options: {
@@ -447,7 +447,8 @@ function createTurnHooks(
       : {}),
     onSubagentProgress({ role, message }) {
       spinner.stop();
-      writeLine(paint(ANSI.dim, `  ↳ [${role}] ${message}`));
+      const displayMessage = shortenHomeInText(message).trim();
+      writeLine(paint(ANSI.dim, `  ↳ [${role}] ${displayMessage}`));
       spinner.start(`Running ${role}...`);
     },
     onToolEnd({ name, result }) {

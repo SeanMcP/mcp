@@ -1,4 +1,8 @@
-import { readClipboardImage, tryLoadImageFromPastedPath } from "./clipboard.ts";
+import {
+  readClipboardImage,
+  readClipboardText,
+  tryLoadImageFromPastedPath,
+} from "./clipboard.ts";
 import type { ImageAttachment } from "../providers/types.ts";
 import { ANSI, stripAnsi } from "./ansi.ts";
 
@@ -35,6 +39,7 @@ export interface ReadPromptOptions {
     lineBeforeCursor: string,
   ) => PromptSuggestionResult | Promise<PromptSuggestionResult>;
   clipboardImageReader?: () => Promise<ImageAttachment | null>;
+  clipboardTextReader?: () => Promise<string | null>;
   imagePathLoader?: (rawText: string) => Promise<ImageAttachment | null>;
   history?: string[];
   color?: boolean;
@@ -151,6 +156,10 @@ export class BracketedPasteStreamParser {
 
   isInPaste(): boolean {
     return this.inPaste;
+  }
+
+  hasPendingPrefix(): boolean {
+    return !this.inPaste && this.buffer.length > 0;
   }
 
   flush(): Array<{ type: "key" | "paste"; data: string }> {
@@ -588,6 +597,7 @@ function createPromptEngine(
   const input: PromptInput = options.input ?? process.stdin;
   const output: PromptOutput = options.output ?? process.stdout;
   const clipboardReader = options.clipboardImageReader ?? readClipboardImage;
+  const clipboardTextReader = options.clipboardTextReader ?? readClipboardText;
   const imagePathLoader = options.imagePathLoader ?? tryLoadImageFromPastedPath;
   const history = options.history ?? [];
   const useColor = options.color ?? Boolean(output.isTTY && !process.env.NO_COLOR);
@@ -613,6 +623,7 @@ function createPromptEngine(
   let wasRaw = false;
   let keyEscapeBuf = "";
   let escTimer: ReturnType<typeof setTimeout> | null = null;
+  let pastePrefixTimer: ReturnType<typeof setTimeout> | null = null;
   // Serialize async handlers so pasted chunks & keystrokes execute in strict order
   let queue = Promise.resolve();
   const enqueue = (fn: () => void | Promise<void>) => {
@@ -888,6 +899,10 @@ function createPromptEngine(
       clearTimeout(escTimer);
       escTimer = null;
     }
+    if (pastePrefixTimer) {
+      clearTimeout(pastePrefixTimer);
+      pastePrefixTimer = null;
+    }
     keyEscapeBuf = "";
     input.off("data", onData);
     input.off("end", onEnd);
@@ -930,12 +945,43 @@ function createPromptEngine(
     if (!isVisible()) return;
     if (imgFromPath) {
       buf.insertImage(imgFromPath);
-      render();
+      await refreshAndRender();
       return;
     }
 
     buf.insertPaste(rawPaste);
-    render();
+    await refreshAndRender();
+  };
+
+  const pasteFromClipboard = async (): Promise<boolean> => {
+    if (await attachClipboardImage()) return true;
+    const clipText = await clipboardTextReader();
+    if (!isVisible()) return true;
+    if (clipText) {
+      const imgFromPath = await imagePathLoader(clipText);
+      if (!isVisible()) return true;
+      if (imgFromPath) {
+        buf.insertImage(imgFromPath);
+      } else {
+        buf.insertPaste(clipText);
+      }
+      await refreshAndRender();
+      return true;
+    }
+    return false;
+  };
+
+  const handleClipboardPasteKey = async () => {
+    const pasted = await pasteFromClipboard();
+    if (!pasted) {
+      if (oneShot) {
+        render({ clearPreviewOnly: true, finalize: true });
+        output.write("[clipboard is empty]\n");
+        render();
+      } else {
+        controller.writeAbove("[clipboard is empty]");
+      }
+    }
   };
 
   const handleTab = async () => {
@@ -1040,18 +1086,9 @@ function createPromptEngine(
       return;
     }
 
-    // Ctrl+V (\x16) or Ctrl+Y (\x19) -> attach image from clipboard
+    // Ctrl+V (\x16) or Ctrl+Y (\x19) -> attach image (or text fallback) from clipboard
     if (seq === "\x16" || seq === "\x19") {
-      const attached = await attachClipboardImage();
-      if (!attached) {
-        if (oneShot) {
-          render({ clearPreviewOnly: true, finalize: true });
-          output.write("[no image found in clipboard]\n");
-          render();
-        } else {
-          controller.writeAbove("[no image found in clipboard]");
-        }
-      }
+      await handleClipboardPasteKey();
       return;
     }
 
@@ -1219,16 +1256,7 @@ function createPromptEngine(
     // CSI u / kitty / modifyOtherKeys Enter & Paste helpers:
     // Ctrl+V as CSI u (`\x1b[118;5u`)
     if (seq === "\x1b[118;5u") {
-      const attached = await attachClipboardImage();
-      if (!attached) {
-        if (oneShot) {
-          output.write("\n[no image found in clipboard]\n");
-          cursorRowFromTop = 0;
-          render();
-        } else {
-          controller.writeAbove("[no image found in clipboard]");
-        }
-      }
+      await handleClipboardPasteKey();
       return;
     }
 
@@ -1245,7 +1273,7 @@ function createPromptEngine(
     }
   };
 
-  const splitAndEnqueueKeys = (raw: string) => {
+  const splitAndEnqueueKeys = (raw: string, flush = false) => {
     const combined = keyEscapeBuf + raw;
     keyEscapeBuf = "";
     if (escTimer) {
@@ -1292,9 +1320,10 @@ function createPromptEngine(
         }
         // Could be an incomplete escape sequence at the end of chunk
         if (
-          i === combined.length - 1 ||
-          /^\x1b\[[0-9;]*$/.test(rest) ||
-          /^\x1b\x1b(?:\[[0-9;]*)?$/.test(rest)
+          !flush &&
+          (i === combined.length - 1 ||
+            /^\x1b\[[0-9;]*$/.test(rest) ||
+            /^\x1b\x1b(?:\[[0-9;]*)?$/.test(rest))
         ) {
           keyEscapeBuf = rest;
           escTimer = setTimeout(() => {
@@ -1332,20 +1361,9 @@ function createPromptEngine(
 
   const onData = (chunk: Buffer | string) => {
     const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    // Handle a standalone Escape keypress cleanly (so Esc dismisses autocomplete preview)
-    if (str === "\x1b" && !parser.isInPaste()) {
-      if (keyEscapeBuf) {
-        splitAndEnqueueKeys("");
-      }
-      keyEscapeBuf = "\x1b";
-      escTimer = setTimeout(() => {
-        const lone = keyEscapeBuf;
-        keyEscapeBuf = "";
-        if (lone) {
-          enqueue(() => processKeySequence(lone));
-        }
-      }, 25);
-      return;
+    if (pastePrefixTimer) {
+      clearTimeout(pastePrefixTimer);
+      pastePrefixTimer = null;
     }
     const events = parser.feed(str);
 
@@ -1360,6 +1378,20 @@ function createPromptEngine(
       } else {
         splitAndEnqueueKeys(ev.data);
       }
+    }
+
+    // If the parser is holding a partial bracketed-paste prefix (e.g. a
+    // standalone ESC keypress `\x1b`), flush it as normal key input if no
+    // continuation arrives shortly so Esc still dismisses autocomplete.
+    if (parser.hasPendingPrefix()) {
+      pastePrefixTimer = setTimeout(() => {
+        pastePrefixTimer = null;
+        for (const ev of parser.flush()) {
+          if (ev.type === "key") {
+            splitAndEnqueueKeys(ev.data, true);
+          }
+        }
+      }, 25);
     }
   };
 
