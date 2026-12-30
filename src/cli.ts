@@ -15,6 +15,7 @@ import { createBuiltinTools } from "./tools/builtins.ts";
 import { loadCustomTools } from "./tools/custom-loader.ts";
 import { loadMcpServerTools } from "./tools/mcp-client.ts";
 import { ToolRegistry } from "./tools/registry.ts";
+import { VERSION } from "./version.ts";
 import {
   promptSessionSelection,
   runInteractive,
@@ -130,7 +131,7 @@ Configuration (~/.agents/):
   ~/.agents/auth.json         API keys (falls back to env OPENROUTER_API_KEY and ~/.pi/agent/auth.json)
   ~/.agents/AGENTS.md         Global instructions (layered with ./AGENTS.md)
   ~/.agents/skills/*/SKILL.md Skills discovered automatically
-  ~/.agents/mcp.json          Stdio MCP server definitions
+  ~/.agents/mcp.json          Stdio or HTTP MCP server definitions
   ~/.agents/tools/*.ts        Drop-in custom tool modules`);
 }
 
@@ -160,7 +161,7 @@ async function main(): Promise<void> {
     return;
   }
   if (args.version) {
-    console.log("mcp 0.1.0");
+    console.log(`mcp ${VERSION}`);
     return;
   }
 

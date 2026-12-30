@@ -8,7 +8,6 @@
     "mcp": "./src/cli.ts"
   },
   "scripts": {
-    "preinstall": "npx only-allow pnpm",
     "start": "node ./src/cli.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc"

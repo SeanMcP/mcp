@@ -4,6 +4,7 @@ import {
   extractStderrSummary,
   loadMcpServerTools,
 } from "../src/tools/mcp-client.ts";
+import { VERSION } from "../src/version.ts";
 
 describe("MCP client (stdio + HTTP)", () => {
   it("connects to a stdio MCP server, handles pagination, and executes tools", async () => {
@@ -14,6 +15,14 @@ describe("MCP client (stdio + HTTP)", () => {
         const msg = JSON.parse(line);
         if (msg.id === undefined) return;
         if (msg.method === "initialize") {
+          if (msg.params.clientInfo.version !== ${JSON.stringify(VERSION)}) {
+            process.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: { code: -32602, message: "unexpected client version" }
+            }) + "\\n");
+            return;
+          }
           process.stdout.write(JSON.stringify({
             jsonrpc: "2.0",
             id: msg.id,
@@ -89,16 +98,22 @@ describe("MCP client (stdio + HTTP)", () => {
 
   it("connects to an HTTP/SSE MCP server and forwards session headers", async () => {
     const seenSessions: Array<string | null> = [];
+    let initializeVersion: string | undefined;
     const mockFetch: typeof fetch = async (_url, init) => {
       const headers = new Headers(init?.headers);
       seenSessions.push(headers.get("mcp-session-id"));
       const body = JSON.parse(String(init?.body)) as {
         id?: number;
         method: string;
-        params?: { name?: string; arguments?: Record<string, unknown> };
+        params?: {
+          name?: string;
+          arguments?: Record<string, unknown>;
+          clientInfo?: { version?: string };
+        };
       };
 
       if (body.method === "initialize") {
+        initializeVersion = body.params?.clientInfo?.version;
         return new Response(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -198,6 +213,7 @@ describe("MCP client (stdio + HTTP)", () => {
     assert.equal(statuses.length, 1);
     assert.equal(statuses[0].connected, true);
     assert.equal(statuses[0].transport, "http");
+    assert.equal(initializeVersion, VERSION);
     assert.equal(tools.length, 3);
     assert.deepEqual(
       tools.map((t) => t.name),

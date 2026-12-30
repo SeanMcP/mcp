@@ -4,6 +4,7 @@ import type {
   McpServerConfig,
   McpStdioServerConfig,
 } from "../config/types.ts";
+import { VERSION } from "../version.ts";
 import type { Tool } from "./types.ts";
 
 interface JsonRpcResponse {
@@ -259,7 +260,7 @@ export class McpStdioClient implements McpClient {
     const res = (await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "mcp", version: "0.1.0" },
+      clientInfo: { name: "mcp", version: VERSION },
     })) as { capabilities?: Record<string, unknown> } | undefined;
     this.capabilities = res?.capabilities ?? {};
     this.notify("notifications/initialized");
@@ -466,7 +467,7 @@ export class McpHttpClient implements McpClient {
     const res = (await this.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "mcp", version: "0.1.0" },
+      clientInfo: { name: "mcp", version: VERSION },
     })) as { capabilities?: Record<string, unknown> } | undefined;
     this.capabilities = res?.capabilities ?? {};
     await this.notify("notifications/initialized");
