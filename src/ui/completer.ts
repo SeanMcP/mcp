@@ -1,16 +1,7 @@
 import { readdir } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { SlashCommand, SlashCommandRegistry } from "../commands/registry.ts";
-
-const IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  "dist",
-  "build",
-  ".next",
-  ".turbo",
-  "coverage",
-]);
+import { IGNORED_DIRS } from "../tools/builtins.ts";
 
 export interface CompletionItem {
   label: string;

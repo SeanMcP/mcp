@@ -1,4 +1,4 @@
-import { ANSI } from "./ansi.ts";
+import { ANSI, truncate } from "./ansi.ts";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -11,12 +11,6 @@ export interface SpinnerOptions {
   color?: boolean;
   intervalMs?: number;
   columns?: number;
-}
-
-function truncate(text: string, maxLength: number): string {
-  if (text.length <= maxLength) return text;
-  if (maxLength <= 1) return text.slice(0, Math.max(0, maxLength));
-  return `${text.slice(0, maxLength - 1)}…`;
 }
 
 /**

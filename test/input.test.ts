@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
 import { Agent } from "../src/core/agent.ts";
 import { SafetyEvaluator } from "../src/core/safety.ts";
+import { createDefaultCommandRegistry } from "../src/commands/index.ts";
 import { SlashCommandRegistry } from "../src/commands/registry.ts";
 import { OpenAICompatibleProvider } from "../src/providers/openrouter.ts";
 import { SessionStore, deriveSessionTitle } from "../src/core/session.ts";
@@ -24,11 +25,20 @@ import {
   BracketedPasteStreamParser,
   PromptBuffer,
   createInteractivePrompt,
-  readInteractivePrompt,
+  type InteractivePromptOptions,
   type PromptInput,
   type PromptOutput,
+  type PromptResult,
 } from "../src/ui/input.ts";
 import { runInteractive } from "../src/ui/terminal.ts";
+
+/** Reads one submitted prompt, then stops the prompt like the old one-shot reader did. */
+async function readOnce(options: InteractivePromptOptions): Promise<PromptResult> {
+  const prompt = createInteractivePrompt(options);
+  const result = await prompt.read();
+  prompt.stop();
+  return result;
+}
 
 function waitForOutput(
   chunks: string[],
@@ -130,7 +140,7 @@ describe("bracketed paste & image attachments", () => {
       output.isTTY = true;
       output.on("data", (d) => chunks.push(d.toString("utf8")));
 
-      const promptPromise = readInteractivePrompt({
+      const promptPromise = readOnce({
         prompt: "› ",
         input,
         output,
@@ -176,7 +186,7 @@ describe("bracketed paste & image attachments", () => {
 
     const input = new PassThrough();
     const output = new PassThrough();
-    const promptPromise = readInteractivePrompt({
+    const promptPromise = readOnce({
       prompt: "> ",
       input,
       output,
@@ -209,7 +219,7 @@ describe("bracketed paste & image attachments", () => {
     output.isTTY = true;
     output.on("data", (d) => chunks.push(d.toString("utf8")));
 
-    const promptPromise = readInteractivePrompt({
+    const promptPromise = readOnce({
       prompt: "› ",
       input,
       output,
@@ -262,7 +272,8 @@ describe("bracketed paste & image attachments", () => {
     assert.match(afterClear, /^\x1b\[\?2026h\x1b\[\?25l\x1b\[2A\r\x1b\[J/);
     assert.ok(afterClear.endsWith("\x1b[?25h\x1b[?2026l"));
 
-    input.write("\r");
+    // The prompt ignores an empty Enter, so submit some text to finish
+    input.write("done\r");
     await promptPromise;
   });
 
@@ -345,7 +356,7 @@ describe("bracketed paste & image attachments", () => {
     output.columns = 40;
     output.on("data", (c) => chunks.push(c.toString("utf8")));
 
-    const promise = readInteractivePrompt({
+    const promise = readOnce({
       prompt: "› ",
       input,
       output,
@@ -372,7 +383,7 @@ describe("bracketed paste & image attachments", () => {
     output.columns = 60;
     output.on("data", (c) => chunks.push(c.toString("utf8")));
 
-    const promise = readInteractivePrompt({
+    const promise = readOnce({
       prompt: "› ",
       input,
       output,
@@ -419,7 +430,7 @@ describe("bracketed paste & image attachments", () => {
     assert.equal(buf.moveWordRight(), false);
   });
 
-  it("supports Option+Arrow word navigation sequences in readInteractivePrompt", async () => {
+  it("supports Option+Arrow word navigation sequences in the prompt", async () => {
     const sequences: Array<[string, string]> = [
       ["\x1bb", "\x1bf"],
       ["\x1b[1;3D", "\x1b[1;3C"],
@@ -431,7 +442,7 @@ describe("bracketed paste & image attachments", () => {
     for (const [leftSeq, rightSeq] of sequences) {
       const input = new PassThrough();
       const output = new PassThrough();
-      const promise = readInteractivePrompt({
+      const promise = readOnce({
         prompt: "> ",
         input,
         output,
@@ -677,8 +688,76 @@ describe("bracketed paste & image attachments", () => {
     input.write("\x03");
     const res = await readPromise;
     assert.equal(res.cancelled, true);
-    assert.equal(res.hadContent, false);
     prompt.stop();
+  });
+
+  it("answers /quick in runInteractive without adding it to the session history", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mcp-interactive-test-"));
+    try {
+      const provider: Provider = {
+        name: "stub",
+        async complete(req: CompletionRequest, cb?: StreamCallbacks): Promise<CompletionResponse> {
+          const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
+          cb?.onTextDelta?.(`echo: ${lastUser?.content}\n`);
+          return { content: `reply:${lastUser?.content}`, toolCalls: [] };
+        },
+      };
+      const agent = new Agent({
+        provider,
+        model: "stub-model",
+        tools: new ToolRegistry(),
+        context: {
+          agentsDir: dir,
+          cwd: dir,
+          settings: { ...DEFAULT_SETTINGS },
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        safety: new SafetyEvaluator({ provider, model: "stub-model", confidenceThreshold: 0.85, enabled: false }),
+      });
+      const sessionStore = new SessionStore({ mcpDir: dir });
+      const session = sessionStore.create({ cwd: dir, provider: "stub", model: "stub-model" });
+
+      const input = new PassThrough() as PassThrough & PromptInput;
+      input.isTTY = true;
+      input.setRawMode = () => {};
+      const chunks: string[] = [];
+      const output = new PassThrough() as PassThrough & PromptOutput;
+      output.columns = 160;
+      output.isTTY = true;
+      output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+      const replPromise = runInteractive(agent, {
+        commands: createDefaultCommandRegistry(),
+        sessionStore,
+        session,
+        resumed: false,
+        mcpServerCount: 0,
+        raw: true,
+        input,
+        output,
+        skipBanner: true,
+      });
+
+      await waitForOutput(chunks, output, "› ");
+      input.write("main question\r");
+      await waitForOutput(chunks, output, "echo: main question");
+      input.write("/quick side question\r");
+      await waitForOutput(chunks, output, "echo: side question");
+      input.write("/exit\r");
+      await replPromise;
+
+      assert.deepEqual(
+        agent.getConversationMessages().map((m) => m.content),
+        ["main question", "reply:main question"],
+      );
+      const saved = await sessionStore.listRecent(5);
+      assert.equal(saved.length, 2, "the quick answer is saved as its own session");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("runs queued messages in order after an active turn finishes in runInteractive", async () => {

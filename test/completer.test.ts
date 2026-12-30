@@ -10,7 +10,19 @@ import {
   createAtCompleter,
   getSlashCompletions,
 } from "../src/ui/completer.ts";
-import { readInteractivePrompt } from "../src/ui/input.ts";
+import {
+  createInteractivePrompt,
+  type InteractivePromptOptions,
+  type PromptResult,
+} from "../src/ui/input.ts";
+
+/** Reads one submitted prompt, then stops the prompt like the old one-shot reader did. */
+async function readOnce(options: InteractivePromptOptions): Promise<PromptResult> {
+  const prompt = createInteractivePrompt(options);
+  const result = await prompt.read();
+  prompt.stop();
+  return result;
+}
 
 describe("@ tab completion", () => {
   it("completes files, directories, hidden files, and ignores lines without @", async () => {
@@ -170,7 +182,7 @@ describe("@ tab completion", () => {
     output.isTTY = false;
     output.on("data", (d) => chunks.push(d.toString("utf8")));
 
-    const promptPromise = readInteractivePrompt({
+    const promptPromise = readOnce({
       prompt: "› ",
       input,
       output,
