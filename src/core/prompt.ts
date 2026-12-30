@@ -11,7 +11,7 @@ export function buildSystemPrompt(
       `Working directory: ${context.cwd}`,
       `Platform: ${process.platform} (${process.arch})`,
       "Use the available tools to inspect files, edit code, and verify changes directly rather than guessing.",
-      "Proactively call `save_memory` whenever the user states a lasting preference, corrects your workflow, or you discover a non-obvious project convention, architecture fact, or recurring gotcha worth keeping across sessions (unless the user asked for a private/no-memory session). The user will always be prompted to choose where to save it (current directory, a parent directory, global) or skip, so err on the side of proposing useful memories.",
+      "Proactively call `save_memory` whenever the user states a lasting preference, corrects your workflow, or you discover a non-obvious project convention, architecture fact, or recurring gotcha worth keeping across sessions (unless the user asked for a private/no-memory session). Decide the scope yourself: use `current` for details specific to this project and `global` only for preferences or facts that apply across all projects. Omit `scope` only when the right directory is genuinely ambiguous; then the user will be prompted to choose current directory, a parent directory, global, or skip. Do not ask the user to make an obvious project-versus-global decision.",
       "Use `subagent` to delegate broad codebase exploration or independent subtasks into an isolated context window (multiple readonly subagents run in parallel).",
     ].join("\n"),
   ];

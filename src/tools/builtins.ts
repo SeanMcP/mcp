@@ -8,7 +8,12 @@ import { getParentDirChoices, slugifyMemoryName } from "../core/memory.ts";
 import { SENSITIVE_PATH_PATTERN } from "../core/safety.ts";
 import { computeUnifiedDiff } from "../ui/diff.ts";
 import { formatPath } from "../ui/path.ts";
-import type { Tool, ToolContext, ToolResult } from "./types.ts";
+import type {
+  MemoryScopeDecision,
+  Tool,
+  ToolContext,
+  ToolResult,
+} from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -635,7 +640,7 @@ export const saveMemoryTool: Tool = {
   name: "save_memory",
   source: "builtin",
   description:
-    "Save a durable memory (user preference, project convention, or recurring fact) to a Markdown file under ~/.mcp/memories/. The user will be prompted to choose the scope (global, a parent directory, or the current directory) or skip.",
+    "Save a durable memory (user preference, project convention, or recurring fact) to a Markdown file under ~/.mcp/memories/. Choose scope 'current' for information specific to the current project and 'global' only for preferences or facts that apply across all projects. If the appropriate directory is ambiguous, omit scope and the user will be prompted to choose the current directory, a parent directory, global, or skip.",
   parameters: {
     type: "object",
     properties: {
@@ -652,6 +657,12 @@ export const saveMemoryTool: Tool = {
         type: "string",
         description: "Optional brief note on why this is worth remembering.",
       },
+      scope: {
+        type: "string",
+        enum: ["current", "global"],
+        description:
+          "Use 'current' for project-specific information or 'global' for cross-project preferences and facts. Omit when the appropriate directory is ambiguous.",
+      },
     },
     required: ["name", "content"],
   },
@@ -664,6 +675,9 @@ export const saveMemoryTool: Tool = {
     const name = String(args.name ?? "").trim();
     const content = String(args.content ?? "").trim();
     const reason = args.reason ? String(args.reason).trim() : undefined;
+    const requestedScope = args.scope === "current" || args.scope === "global"
+      ? args.scope
+      : undefined;
 
     if (!name || !content) {
       return {
@@ -672,19 +686,26 @@ export const saveMemoryTool: Tool = {
       };
     }
 
-    if (!ctx.requestMemoryScope) {
-      return {
-        output: "Memory not saved (no interactive scope prompt available).",
-      };
+    let decision: MemoryScopeDecision;
+    if (requestedScope === "global") {
+      decision = { scope: "global" };
+    } else if (requestedScope === "current") {
+      decision = { scope: "dir", dirPath: ctx.cwd };
+    } else {
+      const requestMemoryScope = ctx.requestMemoryScope;
+      if (!requestMemoryScope) {
+        return {
+          output: "Memory not saved (no interactive scope prompt available).",
+        };
+      }
+      decision = await requestMemoryScope({
+        name: slugifyMemoryName(name),
+        content,
+        reason,
+        cwd: ctx.cwd,
+        parentDirs: getParentDirChoices(ctx.cwd),
+      });
     }
-
-    const decision = await ctx.requestMemoryScope({
-      name: slugifyMemoryName(name),
-      content,
-      reason,
-      cwd: ctx.cwd,
-      parentDirs: getParentDirChoices(ctx.cwd),
-    });
 
     if (decision.scope === "skip") {
       return { output: "Memory not saved (skipped by user)." };

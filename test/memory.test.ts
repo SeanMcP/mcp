@@ -79,6 +79,53 @@ describe("memory (~/.mcp/memories)", () => {
     }
   });
 
+  it("saves clearly scoped memories without asking the user to choose a scope", async () => {
+    const mcpDir = await mkdtemp(join(tmpdir(), "mcp-memory-scope-test-"));
+    const projectDir = join(mcpDir, "repo");
+    try {
+      const memoryStore = new MemoryStore({ mcpDir });
+      const ctx = {
+        cwd: projectDir,
+        skills: [],
+        memoryStore,
+      };
+
+      const projectResult = await saveMemoryTool.execute(
+        {
+          name: "architecture",
+          content: "The agent loop lives in src/core/agent.ts.",
+          scope: "current",
+        },
+        ctx,
+      );
+      assert.match(projectResult.output, /Saved memory "architecture\.md"/);
+      assert.equal(
+        (await memoryStore.listInherited(projectDir)).find(
+          (memory) => memory.name === "architecture",
+        )?.scope,
+        "current",
+      );
+
+      const globalResult = await saveMemoryTool.execute(
+        {
+          name: "preferences",
+          content: "Use concise responses.",
+          scope: "global",
+        },
+        ctx,
+      );
+      assert.match(globalResult.output, /to global/);
+      assert.equal(
+        (await memoryStore.listInherited(projectDir)).find(
+          (memory) => memory.name === "preferences",
+        )?.scope,
+        "global",
+      );
+    } finally {
+      await rm(mcpDir, { recursive: true, force: true });
+    }
+  });
+
   it("prompts for scope in save_memory and supports /memory load, list, clear", async () => {
     const mcpDir = await mkdtemp(join(tmpdir(), "mcp-memory-cmd-test-"));
     try {
