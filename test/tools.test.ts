@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -124,6 +125,33 @@ describe("built-in tools", () => {
       assert.equal(res.isError, true);
       assert.match(res.output, /timed out/);
       assert.doesNotMatch(res.output, /never/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("skips gitignored and deleted files in glob and grep", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    const ctx = { cwd, skills: [] };
+    try {
+      execFileSync("git", ["init", "-q"], { cwd });
+      await writeFile(join(cwd, ".gitignore"), "generated/\n");
+      await mkdir(join(cwd, "generated"));
+      await writeFile(join(cwd, "generated", "out.ts"), "needle");
+      await writeFile(join(cwd, "tracked.ts"), "needle");
+      await writeFile(join(cwd, "deleted.ts"), "needle");
+      execFileSync("git", ["add", "."], { cwd });
+      await rm(join(cwd, "deleted.ts"));
+      await writeFile(join(cwd, "untracked.ts"), "needle");
+
+      const globRes = await globTool.execute({ pattern: "**/*.ts" }, ctx);
+      assert.equal(globRes.output, "tracked.ts\nuntracked.ts");
+
+      const grepRes = await grepTool.execute({ pattern: "needle" }, ctx);
+      assert.equal(grepRes.output, "tracked.ts:1: needle\nuntracked.ts:1: needle");
+
+      const ignoredRes = await grepTool.execute({ pattern: "needle", dir: "generated" }, ctx);
+      assert.equal(ignoredRes.output, "generated/out.ts:1: needle");
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

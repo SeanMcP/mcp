@@ -1,13 +1,16 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { promisify } from "node:util";
 import { getParentDirChoices, slugifyMemoryName } from "../core/memory.ts";
 import { SENSITIVE_PATH_PATTERN } from "../core/safety.ts";
 import { computeUnifiedDiff } from "../ui/diff.ts";
 import { formatPath } from "../ui/path.ts";
 import type { Tool, ToolContext, ToolResult } from "./types.ts";
+
+const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT_CHARS = 30_000;
 const IGNORED_DIRS = new Set([
@@ -134,29 +137,74 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(regex);
 }
 
-async function walkFiles(
-  rootDir: string,
-  baseDir: string,
-  results: string[],
-  maxFiles = 5000,
-): Promise<void> {
-  if (results.length >= maxFiles) return;
-  let entries;
-  try {
-    entries = await readdir(rootDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+const MAX_FILES = 20_000;
+const MAX_GLOB_MATCHES = 500;
+const MAX_GREP_HITS = 200;
 
-  for (const entry of entries) {
-    if (results.length >= maxFiles) return;
-    if (entry.isDirectory()) {
-      if (IGNORED_DIRS.has(entry.name)) continue;
-      await walkFiles(resolve(rootDir, entry.name), baseDir, results, maxFiles);
-    } else if (entry.isFile()) {
-      results.push(relative(baseDir, resolve(rootDir, entry.name)));
-    }
+interface FileList {
+  /** Sorted paths, relative to the listed directory. */
+  files: string[];
+  truncated: boolean;
+}
+
+/**
+ * Lists files under `dir`, respecting .gitignore when `dir` is in a git repo.
+ * Walks the directory when git lists nothing, e.g. for an ignored directory.
+ */
+async function listFiles(dir: string): Promise<FileList> {
+  const gitFiles = await listGitFiles(dir);
+  const files = gitFiles?.length ? gitFiles : await walkFiles(dir);
+  files.sort();
+  return {
+    files: files.slice(0, MAX_FILES),
+    truncated: files.length > MAX_FILES,
+  };
+}
+
+async function listGitFiles(dir: string): Promise<string[] | null> {
+  const lsFiles = (...flags: string[]) =>
+    execFileAsync("git", ["ls-files", "-z", ...flags], {
+      cwd: dir,
+      maxBuffer: 256 * 1024 * 1024,
+    }).then(({ stdout }) => stdout.split("\0").filter(Boolean));
+  try {
+    const [listed, deleted] = await Promise.all([
+      lsFiles("--cached", "--others", "--exclude-standard"),
+      lsFiles("--deleted"),
+    ]);
+    const gone = new Set(deleted);
+    return [...new Set(listed)].filter((f) => !gone.has(f));
+  } catch {
+    return null;
   }
+}
+
+async function walkFiles(dir: string): Promise<string[]> {
+  const results: string[] = [];
+  const walk = async (current: string): Promise<void> => {
+    if (results.length > MAX_FILES) return;
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length > MAX_FILES) return;
+      const fullPath = resolve(current, entry.name);
+      if (entry.isDirectory()) {
+        if (!IGNORED_DIRS.has(entry.name)) await walk(fullPath);
+      } else if (entry.isFile()) {
+        results.push(relative(dir, fullPath));
+      }
+    }
+  };
+  await walk(dir);
+  return results;
+}
+
+function limitNote(what: string): string {
+  return `\n[stopped early: ${what}]`;
 }
 
 export const readTool: Tool = {
@@ -446,14 +494,20 @@ export const globTool: Tool = {
     const searchDir = args.dir
       ? resolveWorkspacePath(ctx.cwd, String(args.dir))
       : ctx.cwd;
-    const files: string[] = [];
-    await walkFiles(searchDir, searchDir, files);
+    const { files, truncated } = await listFiles(searchDir);
     const regex = globToRegExp(pattern);
-    const matches = files.filter((f) => regex.test(f)).sort();
+    const matches = files.filter((f) => regex.test(f));
+    const notes =
+      (truncated ? limitNote(`only the first ${MAX_FILES} files were searched`) : "") +
+      (matches.length > MAX_GLOB_MATCHES
+        ? limitNote(`showing ${MAX_GLOB_MATCHES} of ${matches.length} matches`)
+        : "");
     if (matches.length === 0) {
-      return { output: `No files matched "${pattern}".` };
+      return { output: `No files matched "${pattern}".${notes}` };
     }
-    return { output: truncateOutput(matches.slice(0, 500).join("\n")) };
+    return {
+      output: truncateOutput(matches.slice(0, MAX_GLOB_MATCHES).join("\n")) + notes,
+    };
   },
 };
 
@@ -492,13 +546,16 @@ export const grepTool: Tool = {
     const target = args.dir
       ? resolveWorkspacePath(ctx.cwd, String(args.dir))
       : ctx.cwd;
-    const files: string[] = [];
+    let files: string[];
+    let truncated = false;
     try {
       const targetStat = await stat(target);
       if (targetStat.isFile()) {
-        files.push(relative(ctx.cwd, target));
+        files = [relative(ctx.cwd, target)];
       } else {
-        await walkFiles(target, ctx.cwd, files);
+        const listed = await listFiles(target);
+        files = listed.files.map((f) => relative(ctx.cwd, resolve(target, f)));
+        truncated = listed.truncated;
       }
     } catch (err) {
       return {
@@ -509,7 +566,7 @@ export const grepTool: Tool = {
 
     const hits: string[] = [];
     for (const relPath of files) {
-      if (hits.length >= 200) break;
+      if (hits.length >= MAX_GREP_HITS) break;
       const fullPath = resolve(ctx.cwd, relPath);
       try {
         const info = await stat(fullPath);
@@ -520,7 +577,7 @@ export const grepTool: Tool = {
         for (let i = 0; i < lines.length; i++) {
           if (regex.test(lines[i])) {
             hits.push(`${relPath}:${i + 1}: ${lines[i].trim()}`);
-            if (hits.length >= 200) break;
+            if (hits.length >= MAX_GREP_HITS) break;
           }
         }
       } catch {
@@ -528,10 +585,13 @@ export const grepTool: Tool = {
       }
     }
 
+    const notes =
+      (truncated ? limitNote(`only the first ${MAX_FILES} files were searched`) : "") +
+      (hits.length >= MAX_GREP_HITS ? limitNote(`showing the first ${MAX_GREP_HITS} matches`) : "");
     if (hits.length === 0) {
-      return { output: `No matches for "${rawPattern}".` };
+      return { output: `No matches for "${rawPattern}".${notes}` };
     }
-    return { output: truncateOutput(hits.join("\n")) };
+    return { output: truncateOutput(hits.join("\n")) + notes };
   },
 };
 
