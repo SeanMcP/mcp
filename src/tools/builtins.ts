@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getParentDirChoices, slugifyMemoryName } from "../core/memory.ts";
 import { computeUnifiedDiff } from "../ui/diff.ts";
 import { formatPath } from "../ui/path.ts";
@@ -18,6 +19,9 @@ const IGNORED_DIRS = new Set([
 ]);
 
 function resolveWorkspacePath(cwd: string, inputPath: string): string {
+  if (inputPath === "~" || inputPath.startsWith("~/")) {
+    return join(homedir(), inputPath.slice(1));
+  }
   return isAbsolute(inputPath) ? inputPath : resolve(cwd, inputPath);
 }
 
