@@ -295,6 +295,8 @@ export class Agent {
 
   setCwd(nextCwd: string): void {
     this.context.cwd = nextCwd;
+    // Approvals name paths relative to the old directory
+    this.approvals.length = 0;
     this.refreshSystemPrompt();
   }
 
@@ -340,6 +342,7 @@ export class Agent {
   }
 
   loadMessages(messages: readonly Message[]): void {
+    this.approvals.length = 0;
     this.messages = [
       {
         role: "system",
@@ -506,7 +509,7 @@ export class Agent {
             if (decision !== "deny") {
               const scope = decision === "always" ? "always" : "once";
               this.approvals.push(`[${scope}] ${tc.name}: ${summary}`);
-              this.approvals.splice(0, this.approvals.length - MAX_APPROVALS);
+              if (this.approvals.length > MAX_APPROVALS) this.approvals.shift();
             } else {
               const denied: ToolResult = {
                 output: "Action denied by user.",

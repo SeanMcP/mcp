@@ -282,6 +282,43 @@ describe("safety decision model", () => {
     }
   });
 
+  it("forgets approvals when resuming another session or changing directory", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-approvals-"));
+    try {
+      const provider: Provider = {
+        name: "mock",
+        async complete() {
+          return { content: "", toolCalls: [] };
+        },
+      };
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools: new ToolRegistry(),
+        safety: new SafetyEvaluator({ provider, model: "safety-model", confidenceThreshold: 0.85, enabled: true }),
+      });
+
+      agent.approvals.push("[always] bash: git push origin feat");
+      agent.loadMessages([]);
+      assert.equal(agent.approvals.length, 0);
+
+      agent.approvals.push("[always] bash: rm -rf build");
+      agent.setCwd(tmpdir());
+      assert.equal(agent.approvals.length, 0);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("propagates parent direct user messages into full-mode subagent safety checks", async () => {
     const { createSubagentTool } = await import("../src/core/subagent.ts");
     const cwd = await mkdtemp(join(tmpdir(), "mcp-safety-subagent-"));
