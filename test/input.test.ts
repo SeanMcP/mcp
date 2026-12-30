@@ -806,7 +806,7 @@ describe("bracketed paste & image attachments", () => {
       const idleChunks: string[] = [];
       const onIdleChunk = (c: Buffer) => idleChunks.push(c.toString("utf8"));
       output.on("data", onIdleChunk);
-      await waitForOutput(idleChunks, output, "stub:stub-model (default)\x1b[");
+      await waitForOutput(idleChunks, output, "stub-model (default)\x1b[");
       output.off("data", onIdleChunk);
       input.write("\x04");
       const reloadId = await replPromise;

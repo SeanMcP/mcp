@@ -38,6 +38,13 @@ export interface CompactionResult {
   summary: string;
 }
 
+export interface QuickTurnResult {
+  content: string;
+  model: string;
+  messages: Message[];
+  usage?: Usage;
+}
+
 export interface AgentHooks {
   onThinkingStart?: (info: { step: number }) => void;
   onModelRouted?: (decision: RouteDecision) => void;
@@ -554,5 +561,81 @@ export class Agent {
     }
 
     return lastAssistantText;
+  }
+
+  /**
+   * Resolves the lowest-tier model for the active profile (`fast ?? default`),
+   * falling back to the current session model when no profile is active.
+   */
+  resolveQuickModel(): { model: string; reasoningEffort?: ReasoningEffort } {
+    const profile = this.profiles?.getActiveProfile();
+    if (profile) {
+      const spec = profile.fast ?? profile.default;
+      return {
+        model: spec.model,
+        reasoningEffort: spec.thinking ?? this.reasoningEffort,
+      };
+    }
+    return {
+      model: this.model,
+      reasoningEffort: this.reasoningEffort,
+    };
+  }
+
+  /**
+   * Runs a single tool-less quick turn using the profile's lowest model without
+   * mutating conversation history, `this.model`, or the profile tier ratchet.
+   */
+  async runQuick(
+    userInput: string,
+    hooks: AgentHooks = {},
+    signal?: AbortSignal,
+    images?: ImageAttachment[],
+  ): Promise<QuickTurnResult> {
+    const { model, reasoningEffort } = this.resolveQuickModel();
+    const userMessage: Message = {
+      role: "user",
+      content: userInput,
+      ...(images && images.length > 0 ? { images } : {}),
+    };
+    const requestMessages: Message[] = [...this.messages, userMessage];
+
+    hooks.onThinkingStart?.({ step: 0 });
+    const streamCallbacks =
+      hooks.onTextDelta || hooks.onReasoningDelta
+        ? {
+            onTextDelta: hooks.onTextDelta,
+            onReasoningDelta: hooks.onReasoningDelta,
+          }
+        : undefined;
+
+    const response = await this.provider.complete(
+      {
+        model,
+        messages: requestMessages,
+        reasoningEffort,
+        signal,
+      },
+      streamCallbacks,
+    );
+
+    this.recordUsage(response.usage);
+    hooks.onTurnComplete?.({ usage: response.usage });
+
+    const assistantMessage: Message = {
+      role: "assistant",
+      content: response.content,
+    };
+
+    return {
+      content: response.content,
+      model,
+      messages: [
+        ...this.getConversationMessages(),
+        userMessage,
+        assistantMessage,
+      ],
+      usage: response.usage,
+    };
   }
 }

@@ -136,7 +136,7 @@ describe("@ tab completion", () => {
     const aliasMatch = getSlashCompletions(commands, "/q");
     assert.deepEqual(
       aliasMatch.items.map((i) => i.insertText),
-      ["/exit"],
+      ["/quick ", "/exit"],
     );
 
     // Subcommand completion for /memory and /safety

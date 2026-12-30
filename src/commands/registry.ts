@@ -29,6 +29,7 @@ export interface SlashCommandContext {
   askMemoryScope?: (proposal: MemoryProposal) => Promise<MemoryScopeDecision>;
   runInTerminal?: (fn: () => Promise<void>) => Promise<void>;
   runPrompt?: (prompt: string) => void | Promise<void>;
+  runQuick?: (prompt: string) => void | Promise<void>;
   exit: () => void;
   reload?: () => void | Promise<void>;
 }

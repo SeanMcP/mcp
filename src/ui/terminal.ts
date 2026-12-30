@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline/promises";
+import { saveQuickSession } from "../commands/quick.ts";
 import type { SlashCommandRegistry } from "../commands/registry.ts";
 import type { Agent, AgentHooks, ApprovalDecision } from "../core/agent.ts";
 import {
@@ -521,7 +522,7 @@ export async function runOneShot(
   prompt: string,
   sessionStore: SessionStore,
   session: SessionData,
-  options: { raw?: boolean } = {},
+  options: { raw?: boolean; quick?: boolean } = {},
 ): Promise<void> {
   const rl = process.stdin.isTTY
     ? createInterface({ input: process.stdin, output: process.stdout })
@@ -547,13 +548,21 @@ export async function runOneShot(
   );
 
   try {
-    await agent.runTurn(prompt, hooks);
-    finishStreamLine();
+    if (options.quick) {
+      const result = await agent.runQuick(prompt, hooks);
+      finishStreamLine();
+      await saveQuickSession(sessionStore, agent, result, session);
+    } else {
+      await agent.runTurn(prompt, hooks);
+      finishStreamLine();
+    }
   } catch (err) {
     resetStream();
     throw err;
   } finally {
-    await persistSession(sessionStore, session, agent).catch(() => {});
+    if (!options.quick) {
+      await persistSession(sessionStore, session, agent).catch(() => {});
+    }
     rl?.close();
   }
 }
@@ -609,10 +618,18 @@ export async function runInteractive(
     .map((m) => m.content)
     .filter((c) => c.trim().length > 0 && !c.includes("\n"));
 
+  const formatFooterModel = (model: string): string => {
+    const slash = model.indexOf("/");
+    return slash === -1 ? model : model.slice(slash + 1);
+  };
+
   let running = true;
   let reloading = false;
   let activeAbort: AbortController | null = null;
-  let baseFooter = `${formatPath(agent.context.cwd)} · ${agent.provider.name}:${agent.model} (${agent.reasoningEffort ?? "default"})`;
+  const initialProfilePart = agent.profiles?.activeProfileName
+    ? `${agent.profiles.activeProfileName} · `
+    : "";
+  let baseFooter = `${formatPath(agent.context.cwd)} · ${initialProfilePart}${formatFooterModel(agent.model)} (${agent.reasoningEffort ?? "default"})`;
 
   const formatFooter = (): string => {
     const queuedCount = persistentPrompt.queueLength;
@@ -714,7 +731,7 @@ export async function runInteractive(
     const profilePart = agent.profiles?.activeProfileName
       ? `${agent.profiles.activeProfileName} · `
       : "";
-    baseFooter = `${location} · ${profilePart}${agent.provider.name}:${agent.model} (${thinking})`;
+    baseFooter = `${location} · ${profilePart}${formatFooterModel(agent.model)} (${thinking})`;
     persistentPrompt.refresh();
   };
 
@@ -818,6 +835,48 @@ export async function runInteractive(
         }
       };
 
+      const executeQuickTurn = async (
+        turnPrompt: string,
+        turnImages = images,
+      ) => {
+        activeAbort = new AbortController();
+        persistentPrompt.setTurnActive(true);
+
+        const { hooks, finishStreamLine, resetStream } = createTurnHooks(
+          async (question) => parseApproval(await askInteractiveLine(question)),
+          askMemoryScope,
+          {
+            renderMarkdown: !options.raw && useColor,
+            showSpinner: Boolean(outputStream.isTTY),
+            thinkingDisplay: agent.context.settings.thinkingDisplay,
+            output: persistentPrompt,
+            columns: outputStream.columns,
+          },
+        );
+
+        try {
+          const result = await agent.runQuick(
+            turnPrompt,
+            hooks,
+            activeAbort.signal,
+            turnImages.length > 0 ? turnImages : undefined,
+          );
+          finishStreamLine();
+          await saveQuickSession(sessionStore, agent, result);
+        } catch (err) {
+          resetStream();
+          const error = err as Error;
+          if (error.name !== "AbortError") {
+            persistentPrompt.writeAbove(
+              `${paint(ANSI.red, "Error:")} ${error.message}\n`,
+            );
+          }
+        } finally {
+          activeAbort = null;
+          persistentPrompt.setTurnActive(false);
+        }
+      };
+
       if (trimmed.startsWith("/")) {
         await commands.dispatch(trimmed, {
           agent,
@@ -845,6 +904,7 @@ export async function runInteractive(
             }
           },
           runPrompt: (prompt) => executeAgentTurn(prompt, images),
+          runQuick: (prompt) => executeQuickTurn(prompt, images),
           exit: () => {
             running = false;
           },

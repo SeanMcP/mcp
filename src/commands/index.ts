@@ -1,6 +1,7 @@
 import type { Skill } from "../config/types.ts";
 import { modelCommand, thinkingCommand } from "./model.ts";
 import { profileCommand } from "./profile.ts";
+import { quickCommand } from "./quick.ts";
 import { safetyCommand } from "./safety.ts";
 import { memoryCommand, rememberCommand } from "./memory.ts";
 import { toolsCommand, skillsCommand, mcpCommand } from "./tools.ts";
@@ -66,6 +67,7 @@ export function createDefaultCommandRegistry(
     usageCommand,
     safetyCommand,
     profileCommand,
+    quickCommand,
     memoryCommand,
     rememberCommand,
     skillsCommand,

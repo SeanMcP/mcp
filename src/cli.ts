@@ -21,8 +21,9 @@ import {
   runOneShot,
 } from "./ui/terminal.ts";
 
-interface CliArgs {
+export interface CliArgs {
   prompt?: string;
+  quick: boolean;
   model?: string;
   profile?: string;
   provider?: string;
@@ -44,8 +45,9 @@ const VALID_THINKING: ReadonlySet<string> = new Set([
   "xhigh",
 ]);
 
-function parseArgs(argv: string[]): CliArgs {
+export function parseArgs(argv: string[]): CliArgs {
   const result: CliArgs = {
+    quick: false,
     newSession: false,
     noSafety: false,
     raw: false,
@@ -60,6 +62,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.help = true;
     } else if (arg === "-v" || arg === "--version") {
       result.version = true;
+    } else if (arg === "-q" || arg === "--quick") {
+      result.quick = true;
     } else if (arg === "--no-safety" || arg === "--yolo") {
       result.noSafety = true;
     } else if (arg === "--new") {
@@ -98,9 +102,11 @@ function printHelp(): void {
 Usage:
   mcp                         Start interactive session
   mcp "<prompt>"              Run a single prompt and exit
+  mcp -q "<prompt>"           Run a quick tool-less prompt with the profile's lowest model
   echo "<prompt>" | mcp       Run from piped stdin
 
 Options:
+  -q, --quick                 Run a quick one-off prompt using the profile's lowest model (no tools)
   --profile <id>              Start with a named profile from ~/.mcp/profiles.json
   -m, --model <id>            Override model for this session (detaches from named profile)
   -p, --provider <name>       Override provider (default: openrouter)
@@ -183,10 +189,12 @@ async function main(): Promise<void> {
     tools: mcpTools,
     clients: mcpClients,
     statuses: mcpStatuses,
-  } = await loadMcpServerTools(
-    context.mcpServers,
-    (warn) => console.error(`[warn] ${warn}`),
-  );
+  } = args.quick
+    ? { tools: [], clients: [], statuses: [] }
+    : await loadMcpServerTools(
+        context.mcpServers,
+        (warn) => console.error(`[warn] ${warn}`),
+      );
   tools.registerAll(mcpTools);
 
   const cleanup = () => {
@@ -266,6 +274,12 @@ async function main(): Promise<void> {
   const pipedPrompt = await readStdinIfPiped();
   const oneShotPrompt = args.prompt ?? pipedPrompt;
 
+  if (args.quick && !oneShotPrompt) {
+    console.error("Usage: mcp -q \"<prompt>\" (or pipe input via stdin)");
+    cleanup();
+    process.exit(1);
+  }
+
   let session: SessionData | null = null;
   let resumed = false;
 
@@ -313,6 +327,7 @@ async function main(): Promise<void> {
     if (oneShotPrompt) {
       await runOneShot(agent, oneShotPrompt, sessionStore, session, {
         raw: args.raw,
+        quick: args.quick,
       });
     } else {
       const commands = createDefaultCommandRegistry(context.skills);
