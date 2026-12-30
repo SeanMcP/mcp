@@ -618,18 +618,21 @@ export async function runInteractive(
     .map((m) => m.content)
     .filter((c) => c.trim().length > 0 && !c.includes("\n"));
 
-  const formatFooterModel = (model: string): string => {
-    const slash = model.indexOf("/");
-    return slash === -1 ? model : model.slice(slash + 1);
+  const formatBaseFooter = (gitSummary: string | null): string => {
+    const cwd = formatPath(agent.context.cwd);
+    const location = gitSummary ? `${cwd} ${gitSummary}` : cwd;
+    const profile = agent.profiles?.activeProfileName;
+    const profilePart = profile ? `${profile} · ` : "";
+    const slash = agent.model.indexOf("/");
+    const model = slash === -1 ? agent.model : agent.model.slice(slash + 1);
+    return `${location} · ${profilePart}${model} (${agent.reasoningEffort ?? "default"})`;
   };
 
   let running = true;
   let reloading = false;
   let activeAbort: AbortController | null = null;
-  const initialProfilePart = agent.profiles?.activeProfileName
-    ? `${agent.profiles.activeProfileName} · `
-    : "";
-  let baseFooter = `${formatPath(agent.context.cwd)} · ${initialProfilePart}${formatFooterModel(agent.model)} (${agent.reasoningEffort ?? "default"})`;
+  // The prompt draws before git status is read, so the first footer leaves it out
+  let baseFooter = formatBaseFooter(null);
 
   const formatFooter = (): string => {
     const queuedCount = persistentPrompt.queueLength;
@@ -723,15 +726,7 @@ export async function runInteractive(
   };
 
   const updateBaseFooter = async () => {
-    const thinking = agent.reasoningEffort ?? "default";
-    const gitSummary = await getGitFooterSummary(agent.context.cwd);
-    const location = gitSummary
-      ? `${formatPath(agent.context.cwd)} ${gitSummary}`
-      : formatPath(agent.context.cwd);
-    const profilePart = agent.profiles?.activeProfileName
-      ? `${agent.profiles.activeProfileName} · `
-      : "";
-    baseFooter = `${location} · ${profilePart}${formatFooterModel(agent.model)} (${thinking})`;
+    baseFooter = formatBaseFooter(await getGitFooterSummary(agent.context.cwd));
     persistentPrompt.refresh();
   };
 
