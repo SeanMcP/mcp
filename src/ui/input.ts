@@ -668,9 +668,17 @@ function createPromptEngine(
       transientRows = 0;
       return "";
     }
-    const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+    // Status is rewritten every spinner frame. A hard newline commits each
+    // frame to the scrollback. A bare line leaves the cursor on that row, so
+    // the next erase (which starts at the prompt) never covers it. Move down
+    // onto a fresh row without committing the status line.
+    const normalized = partialLine
+      ? text.endsWith("\n")
+        ? text.slice(0, -1)
+        : text
+      : text.replace(/[\r\n]+$/g, "");
     transientRows = countDisplayRows(normalized, cols);
-    return `${normalized}\n`;
+    return partialLine ? `${normalized}\n` : `${normalized}\x1b[1B\r`;
   };
 
   const buildFinalizedPrompt = (cols: number): string => {
