@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseArgs } from "../src/cli.ts";
+import { combinePromptAndStdin, parseArgs } from "../src/cli.ts";
 import { createDefaultCommandRegistry } from "../src/commands/index.ts";
 import type { AgentsContext } from "../src/config/types.ts";
 import { Agent } from "../src/core/agent.ts";
@@ -32,11 +32,11 @@ function createTestContext(cwd: string): AgentsContext {
       safetyConfidenceThreshold: 0.85,
       maxToolIterations: 10,
       preferredModelProviders: [],
-      mcpServers: {},
     },
     skills: [],
     instructions: [],
     mcpServers: {},
+    customToolPaths: [],
   };
 }
 
@@ -91,6 +91,7 @@ test("/quick and /btw run on the profile's lowest model, leave main history inta
       safety: new SafetyEvaluator({
         provider,
         model: "model/router",
+        confidenceThreshold: 0.85,
         enabled: false,
       }),
       profiles,
@@ -171,6 +172,56 @@ test("/quick and /btw run on the profile's lowest model, leave main history inta
   }
 });
 
+test("runQuick explicitly requests a direct answer without changing the saved prompt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-quick-direct-answer-"));
+  try {
+    let request: CompletionRequest | undefined;
+    const provider: Provider = {
+      name: "openrouter",
+      async complete(req: CompletionRequest): Promise<CompletionResponse> {
+        request = req;
+        return {
+          content: "Use mistralai/mistral-5-flash for an inexpensive profile.",
+          toolCalls: [],
+        };
+      },
+    };
+    const agent = new Agent({
+      provider,
+      model: "model/default",
+      context: createTestContext(dir),
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "model/router",
+        confidenceThreshold: 0.85,
+        enabled: false,
+      }),
+    });
+
+    const prompt = "Suggest a cheap profile using the JSON provided on stdin.";
+    const result = await agent.runQuick(prompt);
+
+    assert.ok(request);
+    const instruction = request.messages[0];
+    assert.equal(instruction?.role, "system");
+    assert.match(instruction.content, /answer directly and completely/i);
+    assert.match(instruction.content, /do not (say you will )?(inspect|use tools)/i);
+    assert.equal(
+      request.messages.filter((message) => message.role === "system").length,
+      1,
+    );
+    assert.equal(request.messages.at(-1)?.content, prompt);
+    assert.deepEqual(
+      result.messages.map((message) => message.content),
+      [prompt, "Use mistralai/mistral-5-flash for an inexpensive profile."],
+    );
+    assert.deepEqual(agent.getConversationMessages(), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("Agent.resolveQuickModel falls back to default tier or manual session model", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-quick-fallback-"));
   try {
@@ -203,6 +254,7 @@ test("Agent.resolveQuickModel falls back to default tier or manual session model
       safety: new SafetyEvaluator({
         provider,
         model: "model/router",
+        confidenceThreshold: 0.85,
         enabled: false,
       }),
       profiles,
@@ -230,6 +282,20 @@ test("parseArgs parses -q and --quick flags", () => {
   const normal = parseArgs(["hello"]);
   assert.equal(normal.quick, false);
   assert.equal(normal.prompt, "hello");
+});
+
+test("combinePromptAndStdin preserves piped context alongside a CLI prompt", () => {
+  const stdin = '{"defaultProfile":"default","profiles":{}}';
+  const prompt = "Suggest a cheap profile from this JSON.";
+  const combined = combinePromptAndStdin(prompt, stdin);
+
+  assert.ok(combined);
+  assert.match(combined, /Suggest a cheap profile/);
+  assert.match(combined, /defaultProfile/);
+  assert.match(combined, /stdin/i);
+  assert.equal(combinePromptAndStdin(prompt), prompt);
+  assert.equal(combinePromptAndStdin(undefined, stdin), stdin);
+  assert.equal(combinePromptAndStdin(prompt, "  \n"), prompt);
 });
 
 test("runOneShot with quick: true saves a fresh session and does not overwrite a resumed session", async () => {
@@ -265,6 +331,7 @@ test("runOneShot with quick: true saves a fresh session and does not overwrite a
       safety: new SafetyEvaluator({
         provider,
         model: "model/router",
+        confidenceThreshold: 0.85,
         enabled: false,
       }),
       profiles,

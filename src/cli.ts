@@ -134,6 +134,15 @@ Configuration (~/.agents/):
   ~/.agents/tools/*.ts        Drop-in custom tool modules`);
 }
 
+export function combinePromptAndStdin(
+  prompt?: string,
+  stdin?: string,
+): string | undefined {
+  if (!prompt) return stdin?.trim() ? stdin : undefined;
+  if (!stdin?.trim()) return prompt;
+  return `${prompt}\n\nThe following context was provided on stdin:\n\n${stdin}`;
+}
+
 async function readStdinIfPiped(): Promise<string | undefined> {
   if (process.stdin.isTTY) return undefined;
   const chunks: Buffer[] = [];
@@ -271,8 +280,8 @@ async function main(): Promise<void> {
   tools.register(createSubagentTool({ parent: agent }));
 
   const sessionStore = new SessionStore();
-  const pipedPrompt = await readStdinIfPiped();
-  const oneShotPrompt = args.prompt ?? pipedPrompt;
+  const pipedInput = await readStdinIfPiped();
+  const oneShotPrompt = combinePromptAndStdin(args.prompt, pipedInput);
 
   if (args.quick && !oneShotPrompt) {
     console.error("Usage: mcp -q \"<prompt>\" (or pipe input via stdin)");

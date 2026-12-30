@@ -200,6 +200,7 @@ describe("sessions (~/.mcp/sessions)", () => {
       assert.deepEqual(
         buildReloadArgs(
           {
+            quick: false,
             noSafety: true,
             raw: true,
             newSession: false,
