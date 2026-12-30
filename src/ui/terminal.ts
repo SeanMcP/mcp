@@ -3,11 +3,7 @@ import { createInterface } from "node:readline/promises";
 import { saveQuickSession } from "../commands/quick.ts";
 import type { SlashCommandRegistry } from "../commands/registry.ts";
 import type { Agent, AgentHooks, ApprovalDecision } from "../core/agent.ts";
-import {
-  formatSessionLine,
-  type SessionData,
-  type SessionStore,
-} from "../core/session.ts";
+import type { SessionData, SessionStore } from "../core/session.ts";
 import type { ImageAttachment, Usage } from "../providers/types.ts";
 import type {
   MemoryProposal,
@@ -36,178 +32,32 @@ function paint(code: string, text: string): string {
   return useColor ? `${code}${text}${ANSI.reset}` : text;
 }
 
-const MCP_ASCII_ART = [
-  " ████  ████    █████   ██████ ",
-  "██  ████  ██  ██   ██  ██   ██",
-  "██   ██   ██  ██       ██   ██",
-  "██   ██   ██  ██   ██  ██   ██",
-  "██   ██   ██   █████   ██████ ",
-  "                       ██     ",
-  "                       ██     ",
-];
-
-export function renderAsciiArt(columns = process.stdout.columns ?? 80): string[] {
-  const width = Math.max(20, columns);
-  const artWidth = MCP_ASCII_ART[0]?.length ?? 27;
-
-  if (width < artWidth + 2) {
-    return [paint(ANSI.bold + ANSI.cyan, "mcp")];
-  }
-
-  const pad = " ".repeat(Math.floor((width - artWidth) / 2));
-  const rule = paint(ANSI.dim, "─".repeat(width));
-  return [
-    rule,
-    "",
-    ...MCP_ASCII_ART.map((line) => `${pad}${paint(ANSI.bold + ANSI.cyan, line)}`),
-    "",
-    rule,
-  ];
+export function formatSessionStatus(
+  agent: Agent,
+  gitSummary: string | null = null,
+): string {
+  const cwd = formatPath(agent.context.cwd);
+  const location = gitSummary ? `${cwd} ${gitSummary}` : cwd;
+  const profile = agent.profiles?.activeProfileName;
+  const profilePart = profile ? `${profile} · ` : "";
+  const slash = agent.model.indexOf("/");
+  const model = slash === -1 ? agent.model : agent.model.slice(slash + 1);
+  const thinking = agent.getEffectiveReasoningEffort() ?? "default";
+  return `${location} · ${profilePart}${model} (${thinking})`;
 }
 
 export function printBanner(
   agent: Agent,
-  mcpServerCount: number,
   session: SessionData,
   resumed: boolean,
 ): void {
-  const { context } = agent;
-  const header = paint(ANSI.bold + ANSI.cyan, "mcp");
-  const modelInfo = `${agent.provider.name}/${agent.model}`;
-  const thinkingInfo = `thinking: ${agent.getEffectiveReasoningEffort() ?? "default"}`;
-  const safetyInfo = agent.safety.enabled
-    ? `safety: ${agent.safety.model} (>=${agent.safety.confidenceThreshold})`
-    : "safety: off";
-  const profileInfo = agent.profiles?.activeProfileName
-    ? ` · profile: ${agent.profiles.activeProfileName}`
-    : "";
-
-  const stats = [
-    `${context.skills.length} skills`,
-    `${agent.tools.list().length} tools`,
-    ...(mcpServerCount > 0
-      ? [`${mcpServerCount} mcp server${mcpServerCount === 1 ? "" : "s"} (connecting)`]
-      : []),
-    ...(context.instructions.length > 0
-      ? [`${context.instructions.length} AGENTS.md`]
-      : []),
-  ].join(" · ");
-
-  const sessionLabel = resumed
-    ? `session: ${session.id} (resumed: "${session.title}")`
-    : `session: ${session.id} (new)`;
-
-  if (!resumed) {
-    if (process.stdout.isTTY) {
-      process.stdout.write("\x1b[2J\x1b[H");
-    }
-    for (const line of renderAsciiArt()) {
-      console.log(line);
-    }
-    console.log("");
+  if (!resumed && process.stdout.isTTY) {
+    process.stdout.write("\x1b[2J\x1b[H");
   }
 
-  console.log(`${header}  ${paint(ANSI.dim, modelInfo)}`);
-  console.log(paint(ANSI.dim, `cwd: ${formatPath(context.cwd)}`));
-  console.log(paint(ANSI.dim, sessionLabel));
-  console.log(
-    paint(ANSI.dim, `${stats} · ${thinkingInfo} · ${safetyInfo}${profileInfo}`),
-  );
-  console.log(
-    paint(
-      ANSI.dim,
-      `Paste text/image paths directly, Ctrl+V for clipboard image, /help for commands, Ctrl+C to cancel/exit.\n`,
-    ),
-  );
-
-  if (resumed && session.messages.length > 0) {
-    const recentChat = session.messages
-      .filter(
-        (m) =>
-          (m.role === "user" || m.role === "assistant") &&
-          (m.content.trim().length > 0 ||
-            (m.role === "user" && (m.images?.length ?? 0) > 0)),
-      )
-      .slice(-4);
-    if (recentChat.length > 0) {
-      console.log(paint(ANSI.dim, "── Recent messages ──"));
-      for (const msg of recentChat) {
-        const prefix =
-          msg.role === "user"
-            ? paint(ANSI.magenta, "›")
-            : paint(ANSI.cyan, "●");
-        const single = msg.content.replace(/\s+/g, " ").trim();
-        const imgTag =
-          msg.role === "user" && msg.images && msg.images.length > 0
-            ? `[+${msg.images.length} image${msg.images.length === 1 ? "" : "s"}] `
-            : "";
-        const combined = `${imgTag}${single}`.trim();
-        const snippet =
-          combined.length > 120 ? `${combined.slice(0, 119)}…` : combined;
-        console.log(`${prefix} ${paint(ANSI.dim, snippet)}`);
-      }
-      console.log("");
-    }
-  }
-}
-
-export async function promptSessionSelection(
-  store: SessionStore,
-): Promise<SessionData | null> {
-  if (!process.stdin.isTTY) return null;
-  const recent = await store.listRecent(5);
-  if (recent.length === 0) return null;
-
-  console.log(paint(ANSI.bold + ANSI.cyan, "Recent sessions:"));
-  console.log(
-    `  ${paint(ANSI.bold, "[0]")} Start a new session ${paint(ANSI.dim, "(default)")}`,
-  );
-  recent.forEach((s, idx) => {
-    console.log(
-      `  ${paint(ANSI.bold, `[${idx + 1}]`)} ${formatSessionLine(s)}`,
-    );
-  });
-
-  const rl = createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: true,
-  });
-
-  try {
-    const answer = (
-      await rl.question(
-        `\n${paint(ANSI.magenta, "?")} Resume session [0-${recent.length}] ${paint(ANSI.dim, "(Enter for new)")}: `,
-      )
-    )
-      .trim()
-      .toLowerCase();
-    console.log("");
-
-    if (!answer || answer === "0" || answer === "n" || answer === "new") {
-      return null;
-    }
-
-    const num = Number(answer);
-    if (Number.isInteger(num) && num >= 1 && num <= recent.length) {
-      return await store.load(recent[num - 1].id);
-    }
-
-    const byId = await store.load(answer);
-    if (byId) return byId;
-
-    console.log(
-      paint(
-        ANSI.yellow,
-        `Unrecognized selection "${answer}"; starting a new session.\n`,
-      ),
-    );
-    return null;
-  } catch {
-    return null;
-  } finally {
-    rl.close();
-  }
+  console.log(paint(ANSI.bold + ANSI.magenta, "mcp"));
+  console.log(paint(ANSI.dim, session.id));
+  console.log(paint(ANSI.dim, formatSessionStatus(agent)));
 }
 
 export function formatToolPreview(output: string, name?: string): string {
@@ -659,14 +509,14 @@ export async function runInteractive(
   agent: Agent,
   options: InteractiveOptions,
 ): Promise<string | null> {
-  const { commands, sessionStore, resumed, mcpServerCount } = options;
+  const { commands, sessionStore, mcpServerCount } = options;
   let announcedMcpReady = mcpServerCount === 0;
   const initialSession = options.session;
   let activeSession = initialSession;
   const inputStream = options.input ?? process.stdin;
   const outputStream = options.output ?? process.stdout;
   if (!options.skipBanner) {
-    printBanner(agent, mcpServerCount, activeSession, resumed);
+    printBanner(agent, activeSession, options.resumed);
   }
 
   const getModelIds = async (): Promise<string[]> => {
@@ -692,15 +542,8 @@ export async function runInteractive(
     .map((m) => m.content)
     .filter((c) => c.trim().length > 0 && !c.includes("\n"));
 
-  const formatBaseFooter = (gitSummary: string | null): string => {
-    const cwd = formatPath(agent.context.cwd);
-    const location = gitSummary ? `${cwd} ${gitSummary}` : cwd;
-    const profile = agent.profiles?.activeProfileName;
-    const profilePart = profile ? `${profile} · ` : "";
-    const slash = agent.model.indexOf("/");
-    const model = slash === -1 ? agent.model : agent.model.slice(slash + 1);
-    return `${location} · ${profilePart}${model} (${agent.getEffectiveReasoningEffort() ?? "default"})`;
-  };
+  const formatBaseFooter = (gitSummary: string | null): string =>
+    formatSessionStatus(agent, gitSummary);
 
   let running = true;
   let reloading = false;

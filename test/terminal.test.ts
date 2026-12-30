@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { PassThrough } from "node:stream";
-import type { AgentHooks } from "../src/core/agent.ts";
+import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
+import { Agent, type AgentHooks } from "../src/core/agent.ts";
+import { ProfileManager } from "../src/core/profiles.ts";
+import { SafetyEvaluator } from "../src/core/safety.ts";
+import type { SessionData } from "../src/core/session.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
+import type { Provider } from "../src/providers/types.ts";
 import { stripAnsi } from "../src/ui/ansi.ts";
 import { createInteractivePrompt, type PromptInput, type PromptOutput } from "../src/ui/input.ts";
-import { createTurnHooks } from "../src/ui/terminal.ts";
+import { createTurnHooks, printBanner } from "../src/ui/terminal.ts";
 
 function renderHooks(
   run: (
@@ -42,6 +48,79 @@ function renderHooks(
     return stripAnsi(chunks.join(""));
   });
 }
+
+describe("start screen", () => {
+  it("prints only the session details", () => {
+    const provider: Provider = {
+      name: "openrouter",
+      complete: async () => ({ content: "", toolCalls: [] }),
+    };
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "router/model",
+      config: {
+        defaultProfile: "default",
+        profiles: {
+          default: { default: { model: "profile/model", thinking: "high" } },
+        },
+      },
+    });
+    const agent = new Agent({
+      provider,
+      model: "openai/model",
+      context: {
+        agentsDir: "/tmp/agents",
+        cwd: "/tmp/project",
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "safety/model",
+        confidenceThreshold: 0.85,
+        enabled: true,
+      }),
+      profiles,
+      reasoningEffort: "medium",
+    });
+    const session: SessionData = {
+      id: "session-123",
+      title: "Old conversation",
+      cwd: "/tmp/project",
+      provider: "openrouter",
+      model: "openai/model",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      messages: [{ role: "user", content: "Do not print this" }],
+    };
+    const output: string[] = [];
+    const log = mock.method(console, "log", (line: string) => output.push(line));
+
+    try {
+      printBanner(agent, session, true);
+      assert.deepEqual(output.map(stripAnsi), [
+        "mcp",
+        "session-123",
+        "/tmp/project · default · model (high)",
+      ]);
+
+      profiles.clearActiveProfile();
+      output.length = 0;
+      printBanner(agent, session, true);
+      assert.deepEqual(output.map(stripAnsi), [
+        "mcp",
+        "session-123",
+        "/tmp/project · model (medium)",
+      ]);
+    } finally {
+      log.mock.restore();
+    }
+  });
+});
 
 describe("compact terminal tool output", () => {
   it("groups routine successful reads instead of printing each call", async () => {

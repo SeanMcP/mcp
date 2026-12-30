@@ -46,8 +46,8 @@ Adjust at runtime with `/safety [on|off|model <id>|threshold <0-1>]` or `--no-sa
 
 Sessions are automatically saved to `~/.mcp/sessions/<id>.json` (override base dir with `MCP_HOME`).
 
-- Launching `mcp` interactively lists your **5 most recent sessions** so you can pick one to resume or press Enter/`0` to start a new session.
-- Optional flags: `mcp --resume <id|latest>` (or `-r`), `mcp --new`.
+- Launching `mcp` interactively starts a new session automatically.
+- Resume saved work with `mcp --resume <id|latest>` (or `-r`), `/sessions`, or `/resume <id|latest>`.
 - Run `/help` for all commands and their current usage. Built-in commands:
 
   | Command | Purpose |

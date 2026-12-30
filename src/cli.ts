@@ -20,11 +20,7 @@ import { loadCustomTools } from "./tools/custom-loader.ts";
 import { McpConnectionLoader } from "./tools/mcp-loader.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import { VERSION } from "./version.ts";
-import {
-  promptSessionSelection,
-  runInteractive,
-  runOneShot,
-} from "./ui/terminal.ts";
+import { runInteractive, runOneShot } from "./ui/terminal.ts";
 
 export interface CliArgs {
   prompt?: string;
@@ -121,7 +117,7 @@ Options:
   -p, --provider <name>       Override provider (default: openrouter)
   --thinking <level>          Reasoning effort: off|low|medium|high|xhigh (default: medium)
   -r, --resume <id|latest>    Resume a saved session by ID, prefix, or "latest"
-  --new                       Skip the startup session picker and start a new session
+  --new                       Start a new session (default; kept for compatibility)
   --safety-model <id>         Override safety decision model
   --no-safety, --yolo         Disable safety decision model checks
   --raw                       Disable Markdown rendering and print raw response text
@@ -130,7 +126,7 @@ Options:
   -h, --help                  Show this help
 
 Sessions (~/.mcp/sessions/):
-  Starting \`mcp\` interactively offers to resume one of the 5 most recent sessions or start new.
+  Starting \`mcp\` interactively starts a new session. Use --resume or /resume to restore one.
 
 Memory (~/.mcp/memories/):
   Mapped per directory (with subdirectory inheritance). Loaded at session start.
@@ -295,9 +291,6 @@ async function main(): Promise<void> {
       process.exit(1);
     }
     resumed = true;
-  } else if (!oneShotPrompt && !args.newSession) {
-    session = await promptSessionSelection(sessionStore);
-    if (session) resumed = true;
   }
 
   if (session) {
