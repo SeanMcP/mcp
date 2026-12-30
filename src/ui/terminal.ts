@@ -319,6 +319,7 @@ function createTurnHooks(
     write: (text) => process.stdout.write(text),
     isTTY,
     color: useColor,
+    columns,
   });
 
   const thinking = new ThinkingDisplay({

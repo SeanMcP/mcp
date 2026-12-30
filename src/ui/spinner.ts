@@ -7,6 +7,13 @@ export interface SpinnerOptions {
   isTTY?: boolean;
   color?: boolean;
   intervalMs?: number;
+  columns?: number;
+}
+
+function truncate(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 1) return text.slice(0, Math.max(0, maxLength));
+  return `${text.slice(0, maxLength - 1)}…`;
 }
 
 /**
@@ -19,6 +26,7 @@ export class ThinkingSpinner {
   private readonly isTTY: boolean;
   private readonly color: boolean;
   private readonly intervalMs: number;
+  private readonly columns: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private frameIdx = 0;
   private active = false;
@@ -29,6 +37,7 @@ export class ThinkingSpinner {
     this.isTTY = options.isTTY ?? false;
     this.color = options.color ?? false;
     this.intervalMs = options.intervalMs ?? 80;
+    this.columns = Math.max(2, options.columns ?? 80);
   }
 
   start(label = "Thinking..."): void {
@@ -67,9 +76,12 @@ export class ThinkingSpinner {
 
   private draw(): void {
     const frame = SPINNER_FRAMES[this.frameIdx];
+    // Leave the last column unused: writing there can trigger an automatic
+    // wrap, leaving stale frames behind when only the current row is cleared.
+    const label = truncate(this.label, Math.max(0, this.columns - 3));
     const text = this.color
-      ? `\r\x1b[2K${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${this.label}${ANSI.reset}`
-      : `\r\x1b[2K${frame} ${this.label}`;
+      ? `\r\x1b[2K${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${label}${ANSI.reset}`
+      : `\r\x1b[2K${frame} ${label}`;
     this.write(text);
   }
 }

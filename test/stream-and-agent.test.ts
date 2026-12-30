@@ -166,6 +166,27 @@ describe("SSE stream parser & agent loop", () => {
     assert.deepEqual(nonTtyWrites, []);
   });
 
+  it("keeps ThinkingSpinner frames on one row in narrow terminals", () => {
+    const writes: string[] = [];
+    const spinner = new ThinkingSpinner({
+      write: (text) => writes.push(text),
+      isTTY: true,
+      color: false,
+      columns: 20,
+      intervalMs: 1000,
+    });
+
+    spinner.start("bash a-very-long-command-summary-that-wraps");
+    spinner.stop();
+
+    const visibleFrame = writes[0].replace(/^\r\x1b\[2K/, "");
+    assert.ok(
+      visibleFrame.length < 20,
+      `spinner frame wrapped at ${visibleFrame.length} columns: ${JSON.stringify(visibleFrame)}`,
+    );
+    assert.ok(visibleFrame.endsWith("…"));
+  });
+
   it("formats provider JSON API errors cleanly with an actionable hint for invalid model IDs", async () => {
     const provider = new OpenAICompatibleProvider({
       name: "openrouter",
