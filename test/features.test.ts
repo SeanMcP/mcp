@@ -249,7 +249,7 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
       // Accept making high default -> applies to session AND persists to settings.json
       await commands.dispatch("/thinking high", ctx);
       assert.equal(agent.reasoningEffort, "high");
-      assert.equal(DEFAULT_SETTINGS.defaultThinking, "low");
+      assert.equal(DEFAULT_SETTINGS.defaultThinking, "medium");
       const afterAccept = JSON.parse(
         await readFile(join(dir, "settings.json"), "utf8"),
       ) as Record<string, unknown>;

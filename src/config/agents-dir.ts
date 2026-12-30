@@ -12,7 +12,7 @@ import type {
 export const DEFAULT_SETTINGS: Settings = {
   defaultProvider: "openrouter",
   defaultModel: "google/gemini-4-hydrogen",
-  defaultThinking: "low",
+  defaultThinking: "medium",
   thinkingDisplay: "compact",
   safetyEnabled: true,
   safetyModel: "google/gemini-3.1-flash-lite",

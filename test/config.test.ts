@@ -4,12 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  DEFAULT_SETTINGS,
   loadAgentsContext,
   parseSkillFrontmatter,
   resolveApiKey,
 } from "../src/config/agents-dir.ts";
 
 describe("config & ~/.agents/ loader", () => {
+  it("defaults thinking to medium", () => {
+    assert.equal(DEFAULT_SETTINGS.defaultThinking, "medium");
+  });
+
   it("parses YAML frontmatter from SKILL.md", () => {
     const fm = parseSkillFrontmatter(`---
 name: my-skill

@@ -119,7 +119,7 @@ Options:
   --profile <id>              Start with a named profile from ~/.mcp/profiles.json
   -m, --model <id>            Override model for this session (detaches from named profile)
   -p, --provider <name>       Override provider (default: openrouter)
-  --thinking <level>          Reasoning effort: off|low|medium|high|xhigh (default: low)
+  --thinking <level>          Reasoning effort: off|low|medium|high|xhigh (default: medium)
   -r, --resume <id|latest>    Resume a saved session by ID, prefix, or "latest"
   --new                       Skip the startup session picker and start a new session
   --safety-model <id>         Override safety decision model
