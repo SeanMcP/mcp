@@ -186,7 +186,7 @@ export class McpConnectionLoader {
         // old load cannot mark the newest load's servers as failed.
         if (generation !== this.generation) return;
         const message = (err as Error).message;
-        this.onWarning?.(`MCP loading failed: ${message}`);
+        this.onWarning?.(`MCP server loading failed: ${message}`);
         this.failUnresolvedStatuses(message);
         finished = true;
       }

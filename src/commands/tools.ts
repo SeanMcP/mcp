@@ -2,7 +2,7 @@ import type { SlashCommand } from "./registry.ts";
 
 export const toolsCommand: SlashCommand = {
   name: "tools",
-  description: "List registered tools (built-in, custom, and MCP)",
+  description: "List registered tools (built-in, custom, and MCP-server)",
   run(_args, ctx) {
     const tools = ctx.agent.tools.list();
     const lines = tools.map(
@@ -33,7 +33,7 @@ export const mcpCommand: SlashCommand = {
   usage: "[tools [server]|reload]",
   description: "Show connected MCP servers, list tools, or reload servers",
   subcommands: [
-    { name: "tools", description: "List registered MCP tools (optional: server name)" },
+    { name: "tools", description: "List tools from MCP servers (optional: server name)" },
     { name: "reload", description: "Re-read mcp.json and reconnect MCP servers" },
   ],
   async run(args, ctx) {
@@ -42,7 +42,7 @@ export const mcpCommand: SlashCommand = {
     const targetServer = parts[1];
     if (sub === "reload") {
       if (!ctx.reloadMcp) {
-        ctx.write("MCP reload is not available in this context.");
+        ctx.write("MCP server reload is not available in this context.");
         return;
       }
       ctx.write("Reloading MCP servers...");

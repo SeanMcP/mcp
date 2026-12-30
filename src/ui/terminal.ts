@@ -51,7 +51,7 @@ export function printBanner(agent: Agent, resumed: boolean): void {
     process.stdout.write("\x1b[2J\x1b[H");
   }
 
-  console.log(paint(ANSI.bold + ANSI.magenta, "mcp"));
+  console.log(paint(ANSI.bold + ANSI.magenta, "MCP servers"));
   console.log(paint(ANSI.dim, formatSessionStatus(agent)));
 }
 
@@ -552,7 +552,7 @@ export async function runInteractive(
     );
     const queuedCount = persistentPrompt.queueLength;
     if (mcpLoading) {
-      return `${baseFooter} · MCP connecting…`;
+      return `${baseFooter} · MCP servers connecting…`;
     }
     if (queuedCount > 0) {
       return `${baseFooter} · ${queuedCount} queued`;
@@ -715,7 +715,7 @@ export async function runInteractive(
       announcedMcpReady = true;
       const connected = statuses.filter((status) => status.connected).length;
       persistentPrompt.writeAbove(
-        paint(ANSI.dim, `MCP ready: ${connected}/${statuses.length} servers connected.\n`),
+        paint(ANSI.dim, `MCP servers: ${connected}/${statuses.length} connected.\n`),
       );
     }
     persistentPrompt.refresh();

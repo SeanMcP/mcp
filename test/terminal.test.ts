@@ -92,7 +92,7 @@ describe("start screen", () => {
     try {
       printBanner(agent, true);
       assert.deepEqual(output.map(stripAnsi), [
-        "mcp",
+        "MCP servers",
         "/tmp/project · default · model (high)",
       ]);
 
@@ -100,7 +100,7 @@ describe("start screen", () => {
       output.length = 0;
       printBanner(agent, true);
       assert.deepEqual(output.map(stripAnsi), [
-        "mcp",
+        "MCP servers",
         "/tmp/project · model (medium)",
       ]);
     } finally {
