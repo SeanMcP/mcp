@@ -41,6 +41,19 @@ describe("sessions (~/.mcp/sessions)", () => {
     assert.equal(formatRelativeTime("2026-12-27T12:00:00.000Z", now), "2d ago");
   });
 
+  it("supports /quit as an alias for /exit", async () => {
+    let exitCalls = 0;
+    const commands = createDefaultCommandRegistry();
+    const ctx = {
+      exit: () => {
+        exitCalls++;
+      },
+    } as Parameters<typeof commands.dispatch>[1];
+
+    assert.equal(await commands.dispatch("/quit", ctx), true);
+    assert.equal(exitCalls, 1);
+  });
+
   it("saves, lists the 5 most recent, and loads by ID, prefix, or latest", async () => {
     const mcpDir = await mkdtemp(join(tmpdir(), "mcp-sessions-test-"));
     try {
