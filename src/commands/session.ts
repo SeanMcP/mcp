@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { formatSessionLine } from "../core/session.ts";
 import { formatPath } from "../ui/path.ts";
-import type { SlashCommand } from "./registry.ts";
+import { pickByNumber, type SlashCommand } from "./registry.ts";
 
 export const cdCommand: SlashCommand = {
   name: "cd",
@@ -109,33 +109,44 @@ export const sessionsCommand: SlashCommand = {
 
 export const resumeCommand: SlashCommand = {
   name: "resume",
-  usage: "<id|latest>",
-  description: "Resume a saved session by ID (or prefix / 'latest')",
+  usage: "<id|latest|recent>",
+  description: "Resume a saved session by ID, 'latest', or pick from 'recent'",
   subcommands: [
     {
       name: "latest",
       description: "Resume the most recent saved session",
     },
+    {
+      name: "recent",
+      description: "Pick from the five most recent saved sessions",
+    },
   ],
   async run(args, ctx) {
-    if (!args) {
+    let sessionRef = args;
+    if (!args || args === "recent") {
       const recent = await ctx.sessionStore.listRecent(5);
       if (recent.length === 0) {
         ctx.write("No saved sessions to resume.");
         return;
       }
       const lines = recent.map((s, i) => `  [${i + 1}] ${formatSessionLine(s)}`);
-      ctx.write(
-        [
-          "Usage: /resume <id|latest>",
-          ...lines,
-        ].join("\n"),
-      );
-      return;
+      if (args !== "recent" || !ctx.ask) {
+        ctx.write(["Usage: /resume <id|latest|recent>", ...lines].join("\n"));
+        return;
+      }
+      ctx.write(`Recent sessions (${recent.length}):\n${lines.join("\n")}`);
+      const answer = (
+        await ctx.ask("Select a session by number or ID (leave blank to cancel): ")
+      ).trim();
+      if (!answer) {
+        ctx.write("Resume cancelled.");
+        return;
+      }
+      sessionRef = pickByNumber(answer, recent.map((s) => s.id));
     }
-    const loaded = await ctx.sessionStore.load(args);
+    const loaded = await ctx.sessionStore.load(sessionRef);
     if (!loaded) {
-      ctx.write(`Session "${args}" not found (or ambiguous prefix).`);
+      ctx.write(`Session "${sessionRef}" not found (or ambiguous prefix).`);
       return;
     }
     ctx.agent.loadMessages(loaded.messages);

@@ -48,6 +48,7 @@ Sessions are automatically saved to `~/.mcp/sessions/<id>.json` (override base d
 
 - Launching `mcp` interactively starts a new session automatically.
 - Resume saved work with `mcp --resume <id|latest>` (or `-r`), `/sessions`, or `/resume <id|latest>`.
+- Run `/resume recent` to list the five most recent sessions, then enter a number to resume it (or leave blank to cancel).
 - Run `/help` for all commands and their current usage. Built-in commands:
 
   | Command | Purpose |

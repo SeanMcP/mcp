@@ -177,6 +177,83 @@ describe("sessions (~/.mcp/sessions)", () => {
     }
   });
 
+  it("lists five recent sessions and resumes one selected by number", async () => {
+    const mcpDir = await mkdtemp(join(tmpdir(), "mcp-resume-recent-test-"));
+    try {
+      const store = new SessionStore({ mcpDir });
+      await mkdir(store.sessionsDir, { recursive: true });
+      for (let i = 1; i <= 6; i++) {
+        const session = store.create({
+          id: `session-${i}`,
+          cwd: mcpDir,
+          provider: "mock",
+          model: "saved-model",
+        });
+        session.messages = [{ role: "user", content: `Prompt ${i}` }];
+        session.title = `Prompt ${i}`;
+        session.updatedAt = `2026-01-0${i}T00:00:00.000Z`;
+        const filePath = join(store.sessionsDir, `${session.id}.json`);
+        await writeFile(filePath, JSON.stringify(session), "utf8");
+        const modified = new Date(session.updatedAt);
+        await utimes(filePath, modified, modified);
+      }
+
+      const agent = new Agent({
+        provider: mockProvider,
+        model: "initial-model",
+        context: {
+          agentsDir: mcpDir,
+          cwd: mcpDir,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools: new ToolRegistry(),
+        safety: new SafetyEvaluator({
+          provider: mockProvider,
+          model: "safety",
+          confidenceThreshold: 0.85,
+          enabled: false,
+        }),
+      });
+      let activeSession = store.create({
+        cwd: mcpDir,
+        provider: "mock",
+        model: "initial-model",
+      });
+      const output: string[] = [];
+      let selectionPrompt = "";
+      const commands = createDefaultCommandRegistry();
+
+      await commands.dispatch("/resume recent", {
+        agent,
+        sessionStore: store,
+        getSession: () => activeSession,
+        setSession: (next) => {
+          activeSession = next;
+        },
+        write: (line) => output.push(line),
+        ask: async (question) => {
+          selectionPrompt = question;
+          return "2";
+        },
+        exit: () => {},
+      });
+
+      assert.match(output[0], /Recent sessions \(5\):/);
+      assert.match(output[0], /\[1\].*Prompt 6/);
+      assert.match(output[0], /\[5\].*Prompt 2/);
+      assert.doesNotMatch(output[0], /Prompt 1/);
+      assert.match(selectionPrompt, /number or ID/i);
+      assert.equal(activeSession.id, "session-5");
+      assert.equal(agent.getConversationMessages()[0]?.content, "Prompt 5");
+    } finally {
+      await rm(mcpDir, { recursive: true, force: true });
+    }
+  });
+
   it("restores messages into Agent and supports /sessions, /resume, /new", async () => {
     const mcpDir = await mkdtemp(join(tmpdir(), "mcp-session-cmd-test-"));
     try {

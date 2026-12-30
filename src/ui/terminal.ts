@@ -46,17 +46,12 @@ export function formatSessionStatus(
   return `${location} · ${profilePart}${model} (${thinking})`;
 }
 
-export function printBanner(
-  agent: Agent,
-  session: SessionData,
-  resumed: boolean,
-): void {
+export function printBanner(agent: Agent, resumed: boolean): void {
   if (!resumed && process.stdout.isTTY) {
     process.stdout.write("\x1b[2J\x1b[H");
   }
 
   console.log(paint(ANSI.bold + ANSI.magenta, "mcp"));
-  console.log(paint(ANSI.dim, session.id));
   console.log(paint(ANSI.dim, formatSessionStatus(agent)));
 }
 
@@ -516,7 +511,7 @@ export async function runInteractive(
   const inputStream = options.input ?? process.stdin;
   const outputStream = options.output ?? process.stdout;
   if (!options.skipBanner) {
-    printBanner(agent, activeSession, options.resumed);
+    printBanner(agent, options.resumed);
   }
 
   const getModelIds = async (): Promise<string[]> => {

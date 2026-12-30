@@ -196,7 +196,7 @@ describe("@ tab completion", () => {
     await new Promise((r) => setTimeout(r, 20));
     const previewOutput = chunks.join("");
     assert.match(previewOutput, /\/remember <text>/);
-    assert.match(previewOutput, /\/resume <id\|latest>/);
+    assert.match(previewOutput, /\/resume <id\|latest\|recent>/);
     assert.match(previewOutput, /\/reload/);
 
     // Down arrow twice moves selection from /remember -> /resume -> /reload, Tab inserts /reload
