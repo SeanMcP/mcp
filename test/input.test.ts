@@ -943,4 +943,149 @@ describe("bracketed paste & image attachments", () => {
     );
     prompt.stop();
   });
+
+  it("handles split-chunk bracketed paste starting with standalone ESC without premature submit", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+    });
+
+    prompt.start();
+    const readPromise = prompt.read();
+    // Terminal sends ESC in its own chunk before the rest of \x1b[200~
+    input.write("\x1b");
+    input.write("[200~line1\nline2\x1b[201~");
+    input.write(" tail\r");
+
+    const res = await readPromise;
+    assert.equal(res.text, "line1\nline2 tail");
+    prompt.stop();
+  });
+
+  it("supports short single-line pastes inline (start, middle, end), updates suggestions, and handles raw chunks", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    let suggestCalls: string[] = [];
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      suggest: (before) => {
+        suggestCalls.push(before);
+        if (before.startsWith("/hel")) {
+          return {
+            items: [{ label: "/help", insertText: "/help ", description: "Show help" }],
+            substring: before,
+          };
+        }
+        return { items: [], substring: "" };
+      },
+    });
+
+    prompt.start();
+
+    // Short bracketed paste of a slash prefix should trigger live suggestions
+    const firstRead = prompt.read();
+    input.write("\x1b[200~/hel\x1b[201~");
+    await waitForOutput(chunks, output, "Show help");
+    assert.ok(suggestCalls.includes("/hel"));
+    // Tab should complete the suggestion from the short paste
+    input.write("\t\r");
+    assert.equal((await firstRead).text, "/help ");
+
+    // Short bracketed pastes at start, middle, and end + raw non-bracketed chunk
+    const secondRead = prompt.read();
+    input.write("world");
+    input.write("\x01"); // Home (start)
+    input.write("\x1b[200~hello \x1b[201~");
+    input.write("\x05"); // End
+    input.write("\x1b[200~!\x1b[201~");
+    input.write("\x1b[D"); // Left 1 (before "!")
+    input.write(" there"); // Raw non-bracketed multi-char chunk
+    input.write("\r");
+    assert.equal((await secondRead).text, "hello world there!");
+    prompt.stop();
+  });
+
+  it("falls back to pasting clipboard text on Ctrl+V when no image is on the clipboard", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      clipboardImageReader: async () => null,
+      clipboardTextReader: async () => "pasted text",
+    });
+
+    prompt.start();
+    const readPromise = prompt.read();
+    input.write("say \x16\r");
+    assert.equal((await readPromise).text, "say pasted text");
+    prompt.stop();
+  });
+
+  it("dismisses live autocomplete preview on standalone ESC after paste prefix timeout", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 80;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      suggest: (before) =>
+        before.startsWith("/hel")
+          ? {
+              items: [{ label: "/help", insertText: "/help ", description: "Show help" }],
+              substring: before,
+            }
+          : { items: [], substring: "" },
+    });
+
+    prompt.start();
+    const readPromise = prompt.read();
+    input.write("/hel");
+    await waitForOutput(chunks, output, "Show help");
+
+    // Standalone ESC should flush after the 25ms prefix timeout and dismiss suggestions
+    chunks.length = 0;
+    input.write("\x1b");
+    await waitForOutput(chunks, output, "› /hel");
+    assert.ok(!chunks.join("").includes("Show help"));
+
+    // Tab should not complete the dismissed suggestion
+    input.write("\t\r");
+    assert.equal((await readPromise).text, "/hel");
+    prompt.stop();
+  });
 });

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
 import { Agent } from "../src/core/agent.ts";
@@ -10,6 +11,8 @@ import { createSubagentTool } from "../src/core/subagent.ts";
 import type { CompletionRequest, Provider } from "../src/providers/types.ts";
 import { createBuiltinTools } from "../src/tools/builtins.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
+import { createInteractivePrompt, type PromptInput, type PromptOutput } from "../src/ui/input.ts";
+import { createTurnHooks } from "../src/ui/terminal.ts";
 
 describe("subagent tool", () => {
   it("runs a readonly subagent with restricted tools, progress, and usage rollup", async () => {
@@ -268,5 +271,37 @@ describe("subagent tool", () => {
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }
+  });
+
+  it("shortens home directory paths to ~/ in subagent progress output", () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+    });
+    const { hooks } = createTurnHooks(async () => "deny", undefined, {
+      renderMarkdown: false,
+      showSpinner: false,
+      output: prompt,
+    });
+
+    const rawPath = join(homedir(), "project", "src", "foo.ts");
+    hooks.onSubagentProgress?.({
+      role: "Explorer",
+      message: `read ${rawPath}`,
+    });
+
+    const rendered = chunks.join("");
+    assert.ok(
+      rendered.includes("↳ [Explorer] read ~/project/src/foo.ts"),
+      `Expected ~/ path in subagent progress, got: ${JSON.stringify(rendered)}`,
+    );
+    assert.ok(!rendered.includes(rawPath));
   });
 });
