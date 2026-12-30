@@ -556,36 +556,27 @@ export function createInteractivePrompt(
     return partialLine ? `${normalized}\n` : `${normalized}\x1b[1B\r`;
   };
 
-  const buildFinalizedPrompt = (cols: number): string => {
-    const { display } = buf.getDisplayInfo();
-    const showBorder = Boolean(options.border);
-    const stroke = showBorder
-      ? useColor
-        ? `${ANSI.dim}${"─".repeat(Math.max(1, cols - 1))}${ANSI.reset}`
-        : "─".repeat(Math.max(1, cols - 1))
-      : "";
+  /** The prompt and draft, between strokes when `border` is on. */
+  const buildPromptBlock = (cols: number, display: string): string => {
     const styledDisplay = useColor
       ? display.replace(
           /\[(Pasted text #\d+: [^\]]+|Image #\d+: [^\]]+)\]/g,
           `${ANSI.cyan}[$1]${ANSI.reset}`,
         )
       : display;
-    let out = "";
-    if (showBorder) out += `${stroke}\n`;
-    out += `${options.prompt}${styledDisplay}`;
-    if (showBorder) out += `\n${stroke}`;
-    out += "\n";
-    return out;
+    const line = `${options.prompt}${styledDisplay}`;
+    if (!options.border) return line;
+    const rule = "─".repeat(Math.max(1, cols - 1));
+    const stroke = useColor ? `${ANSI.dim}${rule}${ANSI.reset}` : rule;
+    return `${stroke}\n${line}\n${stroke}`;
   };
+
+  const buildFinalizedPrompt = (cols: number): string =>
+    `${buildPromptBlock(cols, buf.getDisplayInfo().display)}\n`;
 
   const buildInputFrame = (cols: number): string => {
     const { display, cursorOffset } = buf.getDisplayInfo();
     const showBorder = Boolean(options.border);
-    const stroke = showBorder
-      ? useColor
-        ? `${ANSI.dim}${"─".repeat(Math.max(1, cols - 1))}${ANSI.reset}`
-        : "─".repeat(Math.max(1, cols - 1))
-      : "";
     const footerLine = (() => {
       const configured = resolveFooter();
       if (!configured) return "";
@@ -598,21 +589,7 @@ export function createInteractivePrompt(
       return useColor ? `${ANSI.dim}${text}${ANSI.reset}` : text;
     })();
 
-    const styledDisplay = useColor
-      ? display.replace(
-          /\[(Pasted text #\d+: [^\]]+|Image #\d+: [^\]]+)\]/g,
-          `${ANSI.cyan}[$1]${ANSI.reset}`,
-        )
-      : display;
-
-    let frame = "";
-    if (showBorder) {
-      frame += `${stroke}\n`;
-    }
-    frame += `${options.prompt}${styledDisplay}`;
-    if (showBorder) {
-      frame += `\n${stroke}`;
-    }
+    let frame = buildPromptBlock(cols, display);
 
     const totalRows = countDisplayRows(
       `${" ".repeat(promptVisibleLen)}${display}`,
