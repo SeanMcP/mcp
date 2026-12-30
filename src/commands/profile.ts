@@ -60,6 +60,7 @@ export const profileCommand: SlashCommand = {
       return;
     }
 
+    const filePath = resolveProfilesConfigPath();
     const trimmed = args.trim();
     if (!trimmed) {
       const activeName = manager.activeProfileName;
@@ -105,7 +106,6 @@ export const profileCommand: SlashCommand = {
         return;
       }
 
-      const filePath = resolveProfilesConfigPath();
       try {
         await access(filePath);
       } catch {
@@ -315,13 +315,31 @@ export const profileCommand: SlashCommand = {
 
     // Switch to named profile: /profile <id>
     const targetName = normalizeProfileName(trimmed);
-    const targetProfile = manager.selectProfile(targetName);
+    let targetProfile: ModelProfile | undefined;
+    let canUseMemory = true;
+    try {
+      const latestConfig = parseProfilesConfig(await readFile(filePath, "utf8"));
+      targetProfile = latestConfig.profiles[targetName];
+      canUseMemory = false;
+      if (targetProfile) {
+        manager.reload(latestConfig);
+      }
+    } catch (err) {
+      ctx.write(
+        `Warning: could not reload ${formatPath(filePath)}: ${(err as Error).message} Keeping previous profiles in memory.`,
+      );
+    }
+
+    if (canUseMemory) {
+      targetProfile = manager.profiles[targetName];
+    }
     if (!targetProfile) {
       ctx.write(
         `Profile "${targetName}" not found. Run "/profile setup ${targetName}" or "/profile edit" to create it.`,
       );
       return;
     }
+    manager.selectProfile(targetName);
 
     ctx.agent.model = targetProfile.default.model;
     const session = ctx.getSession();

@@ -393,6 +393,200 @@ test("/profile setup, switching with default prompt, and /model ephemeral overri
   }
 });
 
+test("/profile reloads the latest config before switching profiles", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-profile-reload-test-"));
+  const prevMcpHome = process.env.MCP_HOME;
+  process.env.MCP_HOME = dir;
+  try {
+    const initial: ProfilesConfig = {
+      defaultProfile: "default",
+      routerModel: "google/flash-lite",
+      profiles: {
+        default: {
+          fast: { model: "google/flash" },
+          default: { model: "google/neon" },
+          best: { model: "google/carbon" },
+        },
+      },
+    };
+    await saveProfilesConfig(initial, { mcpDir: dir });
+
+    const provider: Provider = {
+      name: "openrouter",
+      async complete(): Promise<CompletionResponse> {
+        return { content: '{"tier":"best"}', toolCalls: [] };
+      },
+    };
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "google/flash-lite",
+      config: initial,
+    });
+    const agent = new Agent({
+      provider,
+      model: "google/neon",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "s",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+      profiles,
+    });
+    const sessionStore = new SessionStore({ mcpDir: dir });
+    const session = sessionStore.create({
+      cwd: dir,
+      provider: "openrouter",
+      model: agent.model,
+      profile: "default",
+    });
+    const outputs: string[] = [];
+    const commands = createDefaultCommandRegistry([]);
+    const ctx = {
+      agent,
+      sessionStore,
+      getSession: () => session,
+      setSession: () => {},
+      write: (msg: string) => outputs.push(msg),
+      exit: () => {},
+    };
+
+    await profiles.route("hard problem");
+    assert.equal(profiles.getCurrentTier(), "best");
+    agent.model = "google/carbon";
+    session.model = "google/carbon";
+
+    await commands.dispatch("/profile", ctx);
+    assert.equal(agent.model, "google/carbon");
+    assert.equal(session.model, "google/carbon");
+    assert.equal(profiles.getCurrentTier(), "best");
+
+    await commands.dispatch("/profile hyrbid", ctx);
+    assert.equal(profiles.activeProfileName, "default");
+    assert.equal(agent.model, "google/carbon");
+    assert.equal(session.model, "google/carbon");
+    assert.equal(profiles.getCurrentTier(), "best");
+
+    await saveProfilesConfig(
+      {
+        ...initial,
+        profiles: {
+          ...initial.profiles,
+          mistral: {
+            fast: { model: "mistralai/mistral-5-nano" },
+            default: { model: "mistralai/mistral-5-flash" },
+            best: { model: "mistralai/mistral-large-4-0" },
+          },
+        },
+      },
+      { mcpDir: dir },
+    );
+
+    await commands.dispatch("/profile mistral", ctx);
+
+    assert.equal(profiles.activeProfileName, "mistral");
+    assert.equal(agent.model, "mistralai/mistral-5-flash");
+    assert.equal(session.profile, "mistral");
+    assert.equal(session.model, "mistralai/mistral-5-flash");
+
+    await saveProfilesConfig(initial, { mcpDir: dir });
+    const outputCount = outputs.length;
+    await commands.dispatch("/profile mistral", ctx);
+    assert.equal(profiles.activeProfileName, "mistral");
+    assert.equal(agent.model, "mistralai/mistral-5-flash");
+    assert.equal(session.model, "mistralai/mistral-5-flash");
+    assert.ok(
+      outputs
+        .slice(outputCount)
+        .some((output) => output.includes('Profile "mistral" not found')),
+    );
+  } finally {
+    if (prevMcpHome === undefined) delete process.env.MCP_HOME;
+    else process.env.MCP_HOME = prevMcpHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/profile keeps working profiles after a malformed external edit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-profile-invalid-reload-test-"));
+  const prevMcpHome = process.env.MCP_HOME;
+  process.env.MCP_HOME = dir;
+  try {
+    const provider: Provider = {
+      name: "openrouter",
+      async complete(): Promise<CompletionResponse> {
+        return { content: "{}", toolCalls: [] };
+      },
+    };
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "google/flash-lite",
+      config: {
+        defaultProfile: "default",
+        profiles: { default: { default: { model: "google/neon" } } },
+      },
+    });
+    const agent = new Agent({
+      provider,
+      model: "google/neon",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "s",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+      profiles,
+    });
+    const sessionStore = new SessionStore({ mcpDir: dir });
+    const session = sessionStore.create({
+      cwd: dir,
+      provider: "openrouter",
+      model: agent.model,
+      profile: "default",
+    });
+    const outputs: string[] = [];
+    await writeFile(join(dir, "profiles.json"), "{ invalid json");
+
+    await createDefaultCommandRegistry([]).dispatch("/profile default", {
+      agent,
+      sessionStore,
+      getSession: () => session,
+      setSession: () => {},
+      write: (msg) => outputs.push(msg),
+      exit: () => {},
+    });
+
+    assert.equal(profiles.activeProfileName, "default");
+    assert.equal(agent.model, "google/neon");
+    assert.ok(outputs.some((output) => output.includes("Keeping previous profiles")));
+    assert.ok(outputs.some((output) => output.includes("Switched to profile \"default\"")));
+  } finally {
+    if (prevMcpHome === undefined) delete process.env.MCP_HOME;
+    else process.env.MCP_HOME = prevMcpHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("loadProfilesConfig does not overwrite malformed profiles.json when createIfMissing is true", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-profiles-malformed-"));
   try {
