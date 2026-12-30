@@ -760,6 +760,85 @@ describe("bracketed paste & image attachments", () => {
     }
   });
 
+  it("shows the prompt while tools load and waits before starting a turn", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mcp-interactive-test-"));
+    let finishLoading!: () => void;
+    const loading = new Promise<void>((resolve) => {
+      finishLoading = resolve;
+    });
+    let modelCalled = false;
+    try {
+      const provider: Provider = {
+        name: "stub",
+        async complete(req, callbacks) {
+          modelCalled = true;
+          assert.ok(req.tools?.some((tool) => tool.name === "late-tool"));
+          callbacks?.onTextDelta?.("done\n");
+          return { content: "done", toolCalls: [] };
+        },
+      };
+      const tools = new ToolRegistry();
+      const agent = new Agent({
+        provider,
+        model: "stub-model",
+        tools,
+        context: {
+          agentsDir: dir,
+          cwd: dir,
+          settings: { ...DEFAULT_SETTINGS },
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        safety: new SafetyEvaluator({ provider, model: "stub-model", confidenceThreshold: 0.85, enabled: false }),
+        waitForTools: () => loading.then(() => {
+          tools.register({
+            name: "late-tool",
+            description: "Loaded in the background",
+            parameters: { type: "object", properties: {} },
+            execute: async () => ({ output: "ok", isError: false }),
+          });
+        }),
+      });
+      const sessionStore = new SessionStore({ mcpDir: dir });
+      const session = sessionStore.create({ cwd: dir, provider: "stub", model: "stub-model" });
+      const input = new PassThrough() as PassThrough & PromptInput;
+      input.isTTY = true;
+      input.setRawMode = () => {};
+      const chunks: string[] = [];
+      const output = new PassThrough() as PassThrough & PromptOutput;
+      output.columns = 160;
+      output.isTTY = true;
+      output.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+
+      const repl = runInteractive(agent, {
+        commands: createDefaultCommandRegistry(),
+        sessionStore,
+        session,
+        resumed: false,
+        mcpServerCount: 1,
+        raw: true,
+        input,
+        output,
+        skipBanner: true,
+      });
+      await waitForOutput(chunks, output, "› ");
+      assert.equal(modelCalled, false, "the prompt should render before loading finishes");
+      input.write("hello\r");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(modelCalled, false);
+      finishLoading();
+      await waitForOutput(chunks, output, "done");
+      input.write("/exit\r");
+      await repl;
+      assert.equal(modelCalled, true);
+    } finally {
+      finishLoading();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs queued messages in order after an active turn finishes in runInteractive", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mcp-interactive-test-"));
     try {

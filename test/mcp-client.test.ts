@@ -79,6 +79,57 @@ describe("MCP client (stdio + HTTP)", () => {
     }
   });
 
+  it("initializes configured servers concurrently", async () => {
+    const delays = { slow: 80, fast: 10 };
+    const mockFetch = (name: keyof typeof delays): typeof fetch =>
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as { id?: number; method: string };
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        await new Promise((resolve) => setTimeout(resolve, delays[name]));
+        const result = body.method === "initialize"
+          ? { capabilities: {} }
+          : { tools: [{ name: `${name}-tool` }] };
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      };
+
+    const activeRequests = new Set<string>();
+    let maxActiveRequests = 0;
+    const trackedFetch = (name: keyof typeof delays): typeof fetch =>
+      async (url, init) => {
+        activeRequests.add(name);
+        maxActiveRequests = Math.max(maxActiveRequests, activeRequests.size);
+        try {
+          return await mockFetch(name)(url, init);
+        } finally {
+          activeRequests.delete(name);
+        }
+      };
+
+    const { clients, statuses } = await loadMcpServerTools(
+      {
+        slow: { url: "https://slow.test/mcp" },
+        fast: { url: "https://fast.test/mcp" },
+      },
+      undefined,
+      {
+        fetchImpl: ((url, init) =>
+          trackedFetch(String(url).includes("slow") ? "slow" : "fast")(url, init)) as typeof fetch,
+      },
+    );
+
+    try {
+      assert.equal(statuses.length, 2);
+      assert.equal(maxActiveRequests, 2, "server requests should overlap");
+    } finally {
+      for (const client of clients) client.close();
+    }
+  });
+
   it("handles missing stdio binaries gracefully without uncaught errors", async () => {
     const warnings: string[] = [];
     const { tools, clients, statuses } = await loadMcpServerTools(

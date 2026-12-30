@@ -111,6 +111,32 @@ async function loadMcpServers(
   return data.mcpServers;
 }
 
+export interface LoadMcpConfigOptions {
+  cwd?: string;
+  homeDir?: string;
+  agentsDir?: string;
+}
+
+/** Loads only MCP server config, without rereading settings, skills, or tools. */
+export async function loadMcpConfig(
+  options: LoadMcpConfigOptions = {},
+): Promise<Record<string, McpServerConfig>> {
+  const home = options.homeDir ?? homedir();
+  const cwd = resolve(options.cwd ?? process.cwd());
+  const agentsDir = options.agentsDir ?? join(home, ".agents");
+  const projectAgentsDir = join(cwd, ".agents");
+  const [globalMcp, projectAgentsMcp, projectRootMcp] = await Promise.all([
+    loadMcpServers(join(agentsDir, "mcp.json")),
+    loadMcpServers(join(projectAgentsDir, "mcp.json")),
+    loadMcpServers(join(cwd, ".mcp.json")),
+  ]);
+  return {
+    ...globalMcp,
+    ...projectAgentsMcp,
+    ...projectRootMcp,
+  };
+}
+
 async function listToolFiles(toolsDir: string): Promise<string[]> {
   let entries;
   try {

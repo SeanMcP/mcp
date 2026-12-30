@@ -2,7 +2,11 @@
 import { realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { loadAgentsContext, resolveApiKey } from "./config/agents-dir.ts";
+import {
+  loadAgentsContext,
+  loadMcpConfig,
+  resolveApiKey,
+} from "./config/agents-dir.ts";
 import { createDefaultCommandRegistry } from "./commands/index.ts";
 import { Agent } from "./core/agent.ts";
 import { MemoryStore } from "./core/memory.ts";
@@ -13,7 +17,7 @@ import { createSubagentTool } from "./core/subagent.ts";
 import { ProviderRegistry, type ReasoningEffort } from "./providers/index.ts";
 import { createBuiltinTools } from "./tools/builtins.ts";
 import { loadCustomTools } from "./tools/custom-loader.ts";
-import { loadMcpServerTools } from "./tools/mcp-client.ts";
+import { McpConnectionLoader } from "./tools/mcp-loader.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import { VERSION } from "./version.ts";
 import {
@@ -200,38 +204,20 @@ async function main(): Promise<void> {
   );
   tools.registerAll(customTools);
 
-  let {
-    tools: mcpTools,
-    clients: mcpClients,
-    statuses: mcpStatuses,
-  } = args.quick
-    ? { tools: [], clients: [], statuses: [] }
-    : await loadMcpServerTools(
-        context.mcpServers,
-        (warn) => console.error(`[warn] ${warn}`),
-      );
-  tools.registerAll(mcpTools);
+  const mcpLoader = new McpConnectionLoader({
+    tools,
+    onWarning: (warn) => console.error(`[warn] ${warn}`),
+    loadConfigs: async () => {
+      const mcpServers = await loadMcpConfig({ cwd: context.cwd });
+      context.mcpServers = mcpServers;
+      return mcpServers;
+    },
+  });
+  if (!args.quick) mcpLoader.start(context.mcpServers);
 
-  const cleanup = () => {
-    for (const client of mcpClients) client.close();
-  };
+  const cleanup = () => mcpLoader.close();
   process.on("exit", cleanup);
-
-  const reloadMcp = async () => {
-    for (const client of mcpClients) client.close();
-    tools.unregisterBySource("mcp");
-    const refreshed = await loadAgentsContext({ cwd: context.cwd });
-    context.mcpServers = refreshed.mcpServers;
-    const loaded = await loadMcpServerTools(
-      context.mcpServers,
-      (warn) => console.error(`[warn] ${warn}`),
-    );
-    mcpTools = loaded.tools;
-    mcpClients = loaded.clients;
-    mcpStatuses = loaded.statuses;
-    tools.registerAll(mcpTools);
-    return mcpStatuses;
-  };
+  const reloadMcp = () => mcpLoader.reload();
 
   const safety = new SafetyEvaluator({
     provider,
@@ -279,6 +265,7 @@ async function main(): Promise<void> {
     profiles,
     memoryStore,
     reasoningEffort: thinkingLevel,
+    waitForTools: () => mcpLoader.waitForTools(),
   });
   if (inheritedMemories.length > 0) {
     agent.loadMemories(inheritedMemories);
@@ -352,10 +339,11 @@ async function main(): Promise<void> {
         sessionStore,
         session,
         resumed,
-        mcpServerCount: mcpClients.length,
+        mcpServerCount: Object.keys(context.mcpServers).length,
         raw: args.raw,
         verbose: args.verbose,
-        getMcpStatuses: () => mcpStatuses,
+        getMcpStatuses: () => mcpLoader.getStatuses(),
+        onMcpStatusChange: (callback) => mcpLoader.onStatusChange(callback),
         reloadMcp,
       });
 

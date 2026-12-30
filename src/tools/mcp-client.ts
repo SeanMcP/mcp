@@ -42,9 +42,23 @@ export interface McpServerStatus {
   name: string;
   transport: "stdio" | "http";
   connected: boolean;
+  connecting?: boolean;
   toolCount: number;
   tools: string[];
   error?: string;
+}
+
+export interface McpServerLoadResult {
+  tools: Tool[];
+  clients: McpClient[];
+  statuses: McpServerStatus[];
+}
+
+export interface LoadMcpServerOptions {
+  fetchImpl?: typeof fetch;
+  onServerLoaded?: (result: McpServerLoadResult) => void;
+  onClientCreated?: (client: McpClient) => void;
+  onClientClosed?: (client: McpClient) => void;
 }
 
 function isHttpConfig(config: McpServerConfig): config is McpHttpServerConfig {
@@ -597,54 +611,65 @@ function buildResourceTools(client: McpClient): Tool[] {
 export async function loadMcpServerTools(
   configs: Record<string, McpServerConfig>,
   onWarning?: (msg: string) => void,
-  options: { fetchImpl?: typeof fetch } = {},
-): Promise<{
-  tools: Tool[];
-  clients: McpClient[];
-  statuses: McpServerStatus[];
-}> {
-  const tools: Tool[] = [];
-  const clients: McpClient[] = [];
-  const statuses: McpServerStatus[] = [];
+  options: LoadMcpServerOptions = {},
+): Promise<McpServerLoadResult> {
+  const entries = Object.entries(configs);
+  const loaded = await Promise.all(
+    entries.map(async ([name, config]): Promise<McpServerLoadResult> => {
+      const transport: "stdio" | "http" = isHttpConfig(config) ? "http" : "stdio";
+      const client: McpClient = isHttpConfig(config)
+        ? new McpHttpClient(name, config, { fetchImpl: options.fetchImpl })
+        : new McpStdioClient(name, config);
+      options.onClientCreated?.(client);
 
-  for (const [name, config] of Object.entries(configs)) {
-    const transport: "stdio" | "http" = isHttpConfig(config) ? "http" : "stdio";
-    const client: McpClient = isHttpConfig(config)
-      ? new McpHttpClient(name, config, { fetchImpl: options.fetchImpl })
-      : new McpStdioClient(name, config);
-
-    try {
-      await client.initialize();
-      const serverTools = await client.listTools();
-      if (client.supportsResources()) {
-        const resources = await client.listResources();
-        if (resources.length > 0) {
-          serverTools.push(...buildResourceTools(client));
+      try {
+        await client.initialize();
+        const serverTools = await client.listTools();
+        if (client.supportsResources()) {
+          const resources = await client.listResources();
+          if (resources.length > 0) {
+            serverTools.push(...buildResourceTools(client));
+          }
         }
+        const result = {
+          tools: serverTools,
+          clients: [client],
+          statuses: [{
+            name,
+            transport,
+            connected: true,
+            toolCount: serverTools.length,
+            tools: serverTools.map((t) => t.name),
+          }],
+        } satisfies McpServerLoadResult;
+        options.onServerLoaded?.(result);
+        return result;
+      } catch (err) {
+        client.close();
+        options.onClientClosed?.(client);
+        const message = (err as Error).message;
+        const result = {
+          tools: [],
+          clients: [],
+          statuses: [{
+            name,
+            transport,
+            connected: false,
+            toolCount: 0,
+            tools: [],
+            error: message,
+          }],
+        } satisfies McpServerLoadResult;
+        options.onServerLoaded?.(result);
+        onWarning?.(`Skipped MCP server "${name}": ${message}`);
+        return result;
       }
-      tools.push(...serverTools);
-      clients.push(client);
-      statuses.push({
-        name,
-        transport,
-        connected: true,
-        toolCount: serverTools.length,
-        tools: serverTools.map((t) => t.name),
-      });
-    } catch (err) {
-      client.close();
-      const message = (err as Error).message;
-      statuses.push({
-        name,
-        transport,
-        connected: false,
-        toolCount: 0,
-        tools: [],
-        error: message,
-      });
-      onWarning?.(`Skipped MCP server "${name}": ${message}`);
-    }
-  }
+    }),
+  );
 
-  return { tools, clients, statuses };
+  return {
+    tools: loaded.flatMap((result) => result.tools),
+    clients: loaded.flatMap((result) => result.clients),
+    statuses: loaded.flatMap((result) => result.statuses),
+  };
 }

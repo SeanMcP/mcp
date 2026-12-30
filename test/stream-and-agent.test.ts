@@ -109,6 +109,100 @@ describe("SSE stream parser & agent loop", () => {
     }
   });
 
+  it("waits for pending tool initialization before calling the model", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
+    let finishInitialization!: () => void;
+    const initialization = new Promise<void>((resolve) => {
+      finishInitialization = resolve;
+    });
+    let modelCalled = false;
+    const provider: Provider = {
+      name: "mock",
+      async complete(req) {
+        modelCalled = true;
+        assert.ok(req.tools?.some((tool) => tool.name === "late-tool"));
+        return { content: "ok", toolCalls: [] };
+      },
+    };
+    const tools = new ToolRegistry();
+    const agent = new Agent({
+      provider,
+      model: "main-model",
+      context: {
+        agentsDir: cwd,
+        cwd,
+        settings: DEFAULT_SETTINGS,
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools,
+      safety: new SafetyEvaluator({ provider, model: "s", confidenceThreshold: 0.85, enabled: false }),
+      waitForTools: () => initialization.then(() => {
+        tools.register({
+          name: "late-tool",
+          description: "Loaded in the background",
+          parameters: { type: "object", properties: {} },
+          execute: async () => ({ output: "ok", isError: false }),
+        });
+      }),
+    });
+
+    try {
+      let turnFinished = false;
+      const turn = agent.runTurn("hello").then(() => {
+        turnFinished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(modelCalled, false);
+      assert.equal(turnFinished, false);
+      finishInitialization();
+      await turn;
+      assert.equal(modelCalled, true);
+    } finally {
+      finishInitialization();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("cancels a turn waiting for tools when its signal aborts", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
+    const never = new Promise<void>(() => {});
+    const provider: Provider = {
+      name: "mock",
+      async complete() {
+        assert.fail("model should not be called after abort");
+      },
+    };
+    const agent = new Agent({
+      provider,
+      model: "main-model",
+      context: {
+        agentsDir: cwd,
+        cwd,
+        settings: DEFAULT_SETTINGS,
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({ provider, model: "s", confidenceThreshold: 0.85, enabled: false }),
+      waitForTools: () => never,
+    });
+
+    try {
+      const controller = new AbortController();
+      const turn = agent.runTurn("hello", {}, controller.signal);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort();
+      await assert.rejects(turn, (err: unknown) => (err as Error).name === "AbortError");
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("gates risky bash commands with safety model and user approval", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
     try {

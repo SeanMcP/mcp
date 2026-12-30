@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -92,6 +92,86 @@ describe("sessions (~/.mcp/sessions)", () => {
       // Latest
       const latest = await store.load("latest");
       assert.equal(latest?.title, "Prompt number 7");
+    } finally {
+      await rm(mcpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("reads only the newest session files when listing recent sessions", async () => {
+    const mcpDir = await mkdtemp(join(tmpdir(), "mcp-sessions-test-"));
+    let readCount = 0;
+    try {
+      const store = new SessionStore({
+        mcpDir,
+        fs: {
+          readdir,
+          stat,
+          readFile: (async (...args: Parameters<typeof readFile>) => {
+            readCount++;
+            return readFile(...args);
+          }) as typeof readFile,
+        },
+      });
+      await mkdir(store.sessionsDir, { recursive: true });
+      for (let i = 0; i < 8; i++) {
+        const session = store.create({
+          id: `session-${i}`,
+          cwd: mcpDir,
+          provider: "mock",
+          model: "mock-model",
+        });
+        session.messages = [{ role: "user", content: `Prompt ${i}` }];
+        session.title = `Prompt ${i}`;
+        session.updatedAt = new Date(2026, 0, i + 1).toISOString();
+        const filePath = join(store.sessionsDir, `${session.id}.json`);
+        await writeFile(filePath, JSON.stringify(session), "utf8");
+        const modified = new Date(2026, 0, i + 1);
+        await utimes(filePath, modified, modified);
+      }
+
+      const recent = await store.listRecent(5);
+      assert.deepEqual(
+        recent.map((session) => session.title),
+        ["Prompt 7", "Prompt 6", "Prompt 5", "Prompt 4", "Prompt 3"],
+      );
+      assert.equal(readCount, 5, "older session contents should not be read");
+    } finally {
+      await rm(mcpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("orders recent sessions by saved updatedAt even when file mtimes disagree", async () => {
+    const mcpDir = await mkdtemp(join(tmpdir(), "mcp-sessions-test-"));
+    try {
+      const store = new SessionStore({ mcpDir });
+      await mkdir(store.sessionsDir, { recursive: true });
+      const older = store.create({
+        id: "older-content-newer-file",
+        cwd: mcpDir,
+        provider: "mock",
+        model: "mock-model",
+      });
+      older.title = "Older content";
+      older.updatedAt = "2026-01-01T00:00:00.000Z";
+      const newer = store.create({
+        id: "newer-content-older-file",
+        cwd: mcpDir,
+        provider: "mock",
+        model: "mock-model",
+      });
+      newer.title = "Newer content";
+      newer.updatedAt = "2026-02-01T00:00:00.000Z";
+      const olderPath = join(store.sessionsDir, `${older.id}.json`);
+      const newerPath = join(store.sessionsDir, `${newer.id}.json`);
+      await writeFile(olderPath, JSON.stringify(older), "utf8");
+      await writeFile(newerPath, JSON.stringify(newer), "utf8");
+      await utimes(newerPath, new Date(2026, 0, 1), new Date(2026, 0, 1));
+      await utimes(olderPath, new Date(2026, 0, 2), new Date(2026, 0, 2));
+
+      const recent = await store.listRecent(1);
+      assert.equal(recent[0]?.id, newer.id);
+      assert.equal(recent[0]?.updatedAt, "2026-02-01T00:00:00.000Z");
+      assert.equal((await store.load("latest"))?.id, newer.id);
     } finally {
       await rm(mcpDir, { recursive: true, force: true });
     }

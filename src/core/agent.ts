@@ -97,6 +97,8 @@ export interface AgentOptions {
   getDirectUserPrompts?: () => readonly string[];
   /** Approvals list to share, so a subagent's approvals also inform its parent. */
   approvals?: string[];
+  /** Resolves after background tools have finished loading. */
+  waitForTools?: () => Promise<void>;
 }
 
 const MAX_APPROVALS = 10;
@@ -128,6 +130,7 @@ export class Agent {
   readonly memoryStore?: MemoryStore;
   readonly maxToolIterations: number;
   private readonly getDirectUserPromptsOverride?: () => readonly string[];
+  private readonly waitForTools?: () => Promise<void>;
   /** Actions the user approved this session, passed to the safety model as intent. */
   readonly approvals: string[];
 
@@ -154,6 +157,7 @@ export class Agent {
     this.maxToolIterations =
       options.maxToolIterations ?? options.context.settings.maxToolIterations;
     this.getDirectUserPromptsOverride = options.getDirectUserPrompts;
+    this.waitForTools = options.waitForTools;
     this.approvals = options.approvals ?? [];
     this.messages = [
       { role: "system", content: buildSystemPrompt(this.context) },
@@ -369,12 +373,38 @@ export class Agent {
     ];
   }
 
+  private async awaitTools(signal?: AbortSignal): Promise<void> {
+    const gate = this.waitForTools?.();
+    if (!gate || !signal) {
+      await gate;
+      return;
+    }
+    if (signal.aborted) signal.throwIfAborted();
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        gate,
+        new Promise<never>((_, reject) => {
+          onAbort = () => {
+            const err = new Error("aborted");
+            err.name = "AbortError";
+            reject(err);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   async runTurn(
     userInput: string,
     hooks: AgentHooks = {},
     signal?: AbortSignal,
     images?: ImageAttachment[],
   ): Promise<string> {
+    await this.awaitTools(signal);
     let reasoningEffort = this.reasoningEffort;
     if (this.profiles?.activeProfileName) {
       const decision = await this.profiles.route(userInput, {

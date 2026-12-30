@@ -66,6 +66,10 @@ export const mcpCommand: SlashCommand = {
       );
       return;
     }
+    if (statuses.some((status) => status.connecting)) {
+      ctx.write("MCP servers are still connecting. Try again shortly.");
+      return;
+    }
     const showTools = sub === "tools";
     const filteredStatuses =
       showTools && targetServer

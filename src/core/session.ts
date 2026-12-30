@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { mcpHome } from "../config/paths.ts";
 import type { Message } from "../providers/types.ts";
@@ -80,11 +80,21 @@ export function formatSessionLine(
   return `${summary.title} · ${project} · ${when} (${turns} msg${turns === 1 ? "" : "s"}) [${summary.id}]`;
 }
 
+export interface SessionFileSystem {
+  readFile: typeof readFile;
+  readdir: typeof readdir;
+  stat: typeof stat;
+}
+
 export class SessionStore {
   readonly sessionsDir: string;
+  private readonly fs: SessionFileSystem;
 
-  constructor(options: { mcpDir?: string } = {}) {
+  constructor(
+    options: { mcpDir?: string; fs?: SessionFileSystem } = {},
+  ) {
     this.sessionsDir = join(options.mcpDir ?? mcpHome(), "sessions");
+    this.fs = options.fs ?? { readFile, readdir, stat };
   }
 
   private filePath(id: string): string {
@@ -144,7 +154,7 @@ export class SessionStore {
 
   private async loadByExactId(id: string): Promise<SessionData | null> {
     try {
-      const raw = await readFile(this.filePath(id), "utf8");
+      const raw = await this.fs.readFile(this.filePath(id), "utf8");
       const parsed = JSON.parse(raw) as SessionData;
       if (!parsed || typeof parsed.id !== "string" || !Array.isArray(parsed.messages)) {
         return null;
@@ -156,20 +166,50 @@ export class SessionStore {
   }
 
   async listRecent(limit = 5): Promise<SessionSummary[]> {
+    if (limit <= 0) return [];
     let entries;
     try {
-      entries = await readdir(this.sessionsDir, { withFileTypes: true });
+      entries = await this.fs.readdir(this.sessionsDir, { withFileTypes: true });
     } catch {
       return [];
     }
 
+    const candidates = await Promise.all(
+      entries
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
+        .map(async (entry) => {
+          const filePath = join(this.sessionsDir, entry.name);
+          try {
+            const info = await this.fs.stat(filePath);
+            return { filePath, modifiedAtMs: info.mtimeMs };
+          } catch {
+            return null;
+          }
+        }),
+    );
+    const existing = candidates.filter(
+      (candidate): candidate is NonNullable<typeof candidate> => candidate !== null,
+    );
+    existing.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
+
+    // Fast path: newest by mtime usually matches newest by saved updatedAt, so
+    // parse only enough files. If any parsed timestamp disagrees, read all files
+    // and order by saved updatedAt so external touches cannot change recency.
     const summaries: SessionSummary[] = [];
-    for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let mtimeMatchesContent = true;
+    for (const candidate of existing) {
+      if (summaries.length >= limit && mtimeMatchesContent) break;
       try {
-        const raw = await readFile(join(this.sessionsDir, entry.name), "utf8");
+        const raw = await this.fs.readFile(candidate.filePath, "utf8");
         const parsed = JSON.parse(raw) as SessionData;
         if (!parsed?.id || !Array.isArray(parsed.messages)) continue;
+        const updatedAt = parsed.updatedAt || parsed.createdAt || "";
+        if (
+          mtimeMatchesContent &&
+          Math.abs(Date.parse(updatedAt) - candidate.modifiedAtMs) > 1000
+        ) {
+          mtimeMatchesContent = false;
+        }
         summaries.push({
           id: parsed.id,
           title: parsed.title || deriveSessionTitle(parsed.messages),
@@ -177,13 +217,38 @@ export class SessionStore {
           provider: parsed.provider || "",
           model: parsed.model || "",
           createdAt: parsed.createdAt || "",
-          updatedAt: parsed.updatedAt || parsed.createdAt || "",
+          updatedAt,
           messageCount: parsed.messages.filter(
             (m) => m.role === "user" || m.role === "assistant",
           ).length,
         });
       } catch {
         continue;
+      }
+    }
+
+    if (!mtimeMatchesContent) {
+      summaries.length = 0;
+      for (const candidate of existing) {
+        try {
+          const raw = await this.fs.readFile(candidate.filePath, "utf8");
+          const parsed = JSON.parse(raw) as SessionData;
+          if (!parsed?.id || !Array.isArray(parsed.messages)) continue;
+          summaries.push({
+            id: parsed.id,
+            title: parsed.title || deriveSessionTitle(parsed.messages),
+            cwd: parsed.cwd || "",
+            provider: parsed.provider || "",
+            model: parsed.model || "",
+            createdAt: parsed.createdAt || "",
+            updatedAt: parsed.updatedAt || parsed.createdAt || "",
+            messageCount: parsed.messages.filter(
+              (m) => m.role === "user" || m.role === "assistant",
+            ).length,
+          });
+        } catch {
+          continue;
+        }
       }
     }
 

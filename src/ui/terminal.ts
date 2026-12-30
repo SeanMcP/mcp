@@ -85,7 +85,9 @@ export function printBanner(
   const stats = [
     `${context.skills.length} skills`,
     `${agent.tools.list().length} tools`,
-    ...(mcpServerCount > 0 ? [`${mcpServerCount} mcp servers`] : []),
+    ...(mcpServerCount > 0
+      ? [`${mcpServerCount} mcp server${mcpServerCount === 1 ? "" : "s"} (connecting)`]
+      : []),
     ...(context.instructions.length > 0
       ? [`${context.instructions.length} AGENTS.md`]
       : []),
@@ -645,6 +647,7 @@ export interface InteractiveOptions {
   raw?: boolean;
   verbose?: boolean;
   getMcpStatuses?: () => McpServerStatus[];
+  onMcpStatusChange?: (callback: () => void) => void;
   reloadMcp?: () => Promise<McpServerStatus[]>;
   input?: PromptInput;
   output?: PromptOutput;
@@ -657,6 +660,7 @@ export async function runInteractive(
   options: InteractiveOptions,
 ): Promise<string | null> {
   const { commands, sessionStore, resumed, mcpServerCount } = options;
+  let announcedMcpReady = mcpServerCount === 0;
   const initialSession = options.session;
   let activeSession = initialSession;
   const inputStream = options.input ?? process.stdin;
@@ -705,7 +709,13 @@ export async function runInteractive(
   let baseFooter = formatBaseFooter(null);
 
   const formatFooter = (): string => {
+    const mcpLoading = (options.getMcpStatuses?.() ?? []).some(
+      (status) => status.connecting,
+    );
     const queuedCount = persistentPrompt.queueLength;
+    if (mcpLoading) {
+      return `${baseFooter} · MCP connecting…`;
+    }
     if (queuedCount > 0) {
       return `${baseFooter} · ${queuedCount} queued`;
     }
@@ -857,7 +867,25 @@ export async function runInteractive(
       await saveQuickSession(sessionStore, agent, result);
     });
 
+  const announceMcpStatus = () => {
+    const statuses = options.getMcpStatuses?.() ?? [];
+    if (statuses.length === 0 || statuses.some((status) => status.connecting)) {
+      persistentPrompt.refresh();
+      return;
+    }
+    if (!announcedMcpReady) {
+      announcedMcpReady = true;
+      const connected = statuses.filter((status) => status.connected).length;
+      persistentPrompt.writeAbove(
+        paint(ANSI.dim, `MCP ready: ${connected}/${statuses.length} servers connected.\n`),
+      );
+    }
+    persistentPrompt.refresh();
+  };
+  options.onMcpStatusChange?.(announceMcpStatus);
+
   persistentPrompt.start();
+  announceMcpStatus();
 
   try {
     while (running) {
