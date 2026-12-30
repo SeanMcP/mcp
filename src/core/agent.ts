@@ -458,7 +458,11 @@ export class Agent {
             role: "tool",
             toolCallId: tc.id,
             name: tc.name,
-            content: `Error: Invalid JSON arguments for "${tc.name}": ${(err as Error).message}`,
+            content:
+              `Error: Invalid JSON arguments for "${tc.name}": ${(err as Error).message}` +
+              (response.finishReason === "length"
+                ? ". The response hit the output token limit, so the arguments were cut off. Send smaller arguments, e.g. split a large write into several edits."
+                : ""),
           };
         }
 

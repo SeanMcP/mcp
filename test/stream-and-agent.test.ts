@@ -53,6 +53,62 @@ describe("SSE stream parser & agent loop", () => {
     assert.equal(res.toolCalls[0].arguments, '{"command":"ls"}');
   });
 
+  it("throws when the stream reports an error mid-response", async () => {
+    const sse = streamFromChunks([
+      `data: {"choices":[{"delta":{"content":"Partial "}}]}\n\n`,
+      `data: {"error":{"code":502,"message":"Upstream provider disconnected"},"choices":[{"delta":{"content":""},"finish_reason":"error"}]}\n\n`,
+    ]);
+
+    await assert.rejects(
+      parseOpenAISseStream(sse),
+      /Upstream provider disconnected/,
+    );
+  });
+
+  it("explains tool arguments cut off by the output token limit", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
+    try {
+      let turn = 0;
+      const provider: Provider = {
+        name: "mock",
+        async complete(): Promise<CompletionResponse> {
+          turn++;
+          if (turn === 1) {
+            return {
+              content: "",
+              finishReason: "length",
+              toolCalls: [{ id: "tc_1", name: "write", arguments: '{"path":"a.txt","content":"lo' }],
+            };
+          }
+          return { content: "ok", toolCalls: [] };
+        },
+      };
+      const tools = new ToolRegistry();
+      tools.registerAll(createBuiltinTools());
+      const agent = new Agent({
+        provider,
+        model: "main-model",
+        context: {
+          agentsDir: cwd,
+          cwd,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools,
+        safety: new SafetyEvaluator({ provider, model: "s", confidenceThreshold: 0.85, enabled: false }),
+      });
+
+      await agent.runTurn("write it");
+      const toolMsg = agent.getMessages().find((m) => m.role === "tool");
+      assert.match(toolMsg?.content ?? "", /output token limit/);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("gates risky bash commands with safety model and user approval", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "mcp-agent-test-"));
     try {
