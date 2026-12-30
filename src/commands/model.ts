@@ -246,7 +246,8 @@ export const thinkingCommand: SlashCommand = {
     if (!trimmed) {
       const current =
         ctx.agent.getEffectiveReasoningEffort() ?? "default (provider/model default)";
-      const tier = ctx.agent.profiles?.getCurrentTier();
+      const tier = ctx.agent.profiles?.getCurrentTier() ??
+        (ctx.agent.profiles?.getActiveProfile() ? "default" : undefined);
       const fallback = ctx.agent.reasoningEffort ?? "provider/model default";
       const profileThinking = tier
         ? ctx.agent.profiles?.getActiveProfile()?.[tier]?.thinking

@@ -152,6 +152,57 @@ test("ProfileManager routes same-model tiers with different thinking settings", 
   assert.equal(requests.length, 2);
 });
 
+test("effective thinking shows the default tier before the first routed turn", () => {
+  const { provider } = createFakeProvider([]);
+  const profiles = new ProfileManager({
+    providerClient: provider,
+    routerModel: "google/flash-lite",
+    config: {
+      defaultProfile: "mistral",
+      profiles: {
+        mistral: {
+          fast: { model: "mistralai/mistral-5-nano" },
+          default: {
+            model: "mistralai/mistral-5-flash",
+            thinking: "medium",
+          },
+          best: { model: "mistralai/mistral-large-4-0" },
+        },
+      },
+    },
+  });
+
+  assert.equal(profiles.getCurrentTier(), null);
+  const agent = new Agent({
+    provider,
+    model: "mistralai/mistral-5-flash",
+    context: {
+      agentsDir: "/tmp/mcp-profile-thinking-display",
+      cwd: "/tmp/mcp-profile-thinking-display",
+      settings: { ...DEFAULT_SETTINGS },
+      instructions: [],
+      skills: [],
+      mcpServers: {},
+      customToolPaths: [],
+    },
+    tools: new ToolRegistry(),
+    safety: new SafetyEvaluator({
+      provider,
+      model: "s",
+      confidenceThreshold: 0.8,
+      enabled: false,
+    }),
+    profiles,
+    reasoningEffort: "low",
+  });
+
+  assert.equal(agent.getEffectiveReasoningEffort(), "medium");
+
+  profiles.reload(profiles.toConfig());
+  assert.equal(profiles.getCurrentTier(), null);
+  assert.equal(agent.getEffectiveReasoningEffort(), "medium");
+});
+
 test("ProfileManager handles 2-tier profiles with dynamic prompt and ratchet ceiling", async () => {
   const { provider, requests } = createFakeProvider([
     '{"tier":"fast","reason":"simple"}',

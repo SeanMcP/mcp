@@ -166,8 +166,8 @@ export class Agent {
 
   getEffectiveReasoningEffort(): ReasoningEffort | undefined {
     const profile = this.profiles?.getActiveProfile();
-    const tier = this.profiles?.getCurrentTier();
-    return (tier ? profile?.[tier]?.thinking : undefined) ?? this.reasoningEffort;
+    const tier = this.profiles?.getCurrentTier() ?? "default";
+    return profile?.[tier]?.thinking ?? this.reasoningEffort;
   }
 
   addUsage(usage: Partial<SessionUsage>): void {
