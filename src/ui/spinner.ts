@@ -1,6 +1,20 @@
 import { ANSI, truncate } from "./ansi.ts";
 
-const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export const DEFAULT_SPINNER_INTERVAL_MS = 80;
+
+export function formatSpinnerFrame(
+  frameIdx: number,
+  label: string,
+  options?: { color?: boolean; columns?: number },
+): string {
+  const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length];
+  const maxWidth = options?.columns !== undefined ? Math.max(0, options.columns - 3) : null;
+  const text = maxWidth !== null ? truncate(label, maxWidth) : label;
+  return options?.color
+    ? `${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${text}${ANSI.reset}`
+    : `${frame} ${text}`;
+}
 
 export interface SpinnerOptions {
   write: (text: string) => void;
@@ -37,7 +51,7 @@ export class ThinkingSpinner {
     this.liveClear = options.liveClear;
     this.isTTY = options.isTTY ?? false;
     this.color = options.color ?? false;
-    this.intervalMs = options.intervalMs ?? 80;
+    this.intervalMs = options.intervalMs ?? DEFAULT_SPINNER_INTERVAL_MS;
     this.columns = Math.max(2, options.columns ?? 80);
   }
 
@@ -80,13 +94,12 @@ export class ThinkingSpinner {
   }
 
   private draw(): void {
-    const frame = SPINNER_FRAMES[this.frameIdx];
     // Leave the last column unused: writing there can trigger an automatic
     // wrap, leaving stale frames behind when only the current row is cleared.
-    const label = truncate(this.label, Math.max(0, this.columns - 3));
-    const text = this.color
-      ? `${ANSI.cyan}${frame}${ANSI.reset} ${ANSI.dim}${label}${ANSI.reset}`
-      : `${frame} ${label}`;
+    const text = formatSpinnerFrame(this.frameIdx, this.label, {
+      color: this.color,
+      columns: this.columns,
+    });
     if (this.liveWrite) {
       this.liveWrite(text);
     } else {

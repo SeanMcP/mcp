@@ -20,7 +20,12 @@ import {
 } from "./input.ts";
 import { StreamingMarkdownRenderer } from "./markdown.ts";
 import { formatPath, shortenHomeInText } from "./path.ts";
-import { ThinkingSpinner } from "./spinner.ts";
+import {
+  DEFAULT_SPINNER_INTERVAL_MS,
+  SPINNER_FRAMES,
+  ThinkingSpinner,
+  formatSpinnerFrame,
+} from "./spinner.ts";
 import { ThinkingDisplay } from "./thinking.ts";
 import type { ThinkingDisplayMode } from "../config/types.ts";
 import type { McpServerStatus } from "../tools/mcp-client.ts";
@@ -46,13 +51,12 @@ export function formatSessionStatus(
   return `${location} · ${profilePart}${model} (${thinking})`;
 }
 
-export function printBanner(agent: Agent, resumed: boolean): void {
+export function printBanner(resumed: boolean): void {
   if (!resumed && process.stdout.isTTY) {
     process.stdout.write("\x1b[2J\x1b[H");
   }
 
-  console.log(paint(ANSI.bold + ANSI.magenta, "MCP servers"));
-  console.log(paint(ANSI.dim, formatSessionStatus(agent)));
+  console.log(paint(ANSI.bold + ANSI.magenta, "mcp"));
 }
 
 export function formatToolPreview(output: string, name?: string): string {
@@ -504,14 +508,13 @@ export async function runInteractive(
   agent: Agent,
   options: InteractiveOptions,
 ): Promise<string | null> {
-  const { commands, sessionStore, mcpServerCount } = options;
-  let announcedMcpReady = mcpServerCount === 0;
+  const { commands, sessionStore } = options;
   const initialSession = options.session;
   let activeSession = initialSession;
   const inputStream = options.input ?? process.stdin;
   const outputStream = options.output ?? process.stdout;
   if (!options.skipBanner) {
-    printBanner(agent, options.resumed);
+    printBanner(options.resumed);
   }
 
   const getModelIds = async (): Promise<string[]> => {
@@ -546,14 +549,46 @@ export async function runInteractive(
   // The prompt draws before git status is read, so the first footer leaves it out
   let baseFooter = formatBaseFooter(null);
 
-  const formatFooter = (): string => {
-    const mcpLoading = (options.getMcpStatuses?.() ?? []).some(
-      (status) => status.connecting,
-    );
-    const queuedCount = persistentPrompt.queueLength;
-    if (mcpLoading) {
-      return `${baseFooter} · MCP servers connecting…`;
+  let loadingSpinnerIdx = 0;
+  let loadingSpinnerTimer: ReturnType<typeof setInterval> | null = null;
+
+  const isMcpConnecting = (): boolean =>
+    (options.getMcpStatuses?.() ?? []).some((status) => status.connecting);
+
+  const stopLoadingSpinner = () => {
+    if (loadingSpinnerTimer) {
+      clearInterval(loadingSpinnerTimer);
+      loadingSpinnerTimer = null;
     }
+  };
+
+  const syncLoadingSpinner = () => {
+    if (isMcpConnecting() && outputStream.isTTY) {
+      if (!loadingSpinnerTimer) {
+        loadingSpinnerIdx = 0;
+        loadingSpinnerTimer = setInterval(() => {
+          loadingSpinnerIdx = (loadingSpinnerIdx + 1) % SPINNER_FRAMES.length;
+          persistentPrompt.refresh();
+        }, DEFAULT_SPINNER_INTERVAL_MS);
+        loadingSpinnerTimer.unref?.();
+      }
+    } else {
+      stopLoadingSpinner();
+    }
+  };
+
+  const formatHeader = (): string | undefined => {
+    if (isMcpConnecting()) {
+      return formatSpinnerFrame(loadingSpinnerIdx, "Loading...", {
+        color: useColor,
+        columns: outputStream.columns,
+      });
+    }
+    return options.mcpServerCount > 0 ? "" : undefined;
+  };
+
+  const formatFooter = (): string => {
+    const queuedCount = persistentPrompt.queueLength;
     if (queuedCount > 0) {
       return `${baseFooter} · ${queuedCount} queued`;
     }
@@ -580,6 +615,7 @@ export async function runInteractive(
     history: promptHistory,
     color: useColor,
     border: true,
+    header: formatHeader,
     footer: formatFooter,
     onQueue: (result, queueLength) => {
       const rawSnippet =
@@ -706,18 +742,7 @@ export async function runInteractive(
     });
 
   const announceMcpStatus = () => {
-    const statuses = options.getMcpStatuses?.() ?? [];
-    if (statuses.length === 0 || statuses.some((status) => status.connecting)) {
-      persistentPrompt.refresh();
-      return;
-    }
-    if (!announcedMcpReady) {
-      announcedMcpReady = true;
-      const connected = statuses.filter((status) => status.connected).length;
-      persistentPrompt.writeAbove(
-        paint(ANSI.dim, `MCP servers: ${connected}/${statuses.length} connected.\n`),
-      );
-    }
+    syncLoadingSpinner();
     persistentPrompt.refresh();
   };
   options.onMcpStatusChange?.(announceMcpStatus);
@@ -822,6 +847,7 @@ export async function runInteractive(
       await runAgentTurn(trimmed, images);
     }
   } finally {
+    stopLoadingSpinner();
     persistentPrompt.stop();
     process.off("SIGINT", onSigintDuringTurn);
   }

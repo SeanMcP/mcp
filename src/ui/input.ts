@@ -44,6 +44,8 @@ export interface InteractivePromptOptions {
   color?: boolean;
   /** Draw a horizontal stroke above and below the prompt (visual only). */
   border?: boolean;
+  /** Optional status line rendered immediately above the input area. */
+  header?: string | (() => string | undefined);
   /** Optional status line rendered immediately beneath the input area. */
   footer?: string | (() => string | undefined);
   /** Called whenever the user presses Enter while a turn is active. */
@@ -517,6 +519,9 @@ export function createInteractivePrompt(
     previewHidden = false;
   };
 
+  const resolveHeader = (): string | undefined =>
+    typeof options.header === "function" ? options.header() : options.header;
+
   const resolveFooter = (): string | undefined =>
     typeof options.footer === "function" ? options.footer() : options.footer;
 
@@ -589,7 +594,18 @@ export function createInteractivePrompt(
       return useColor ? `${ANSI.dim}${text}${ANSI.reset}` : text;
     })();
 
-    let frame = buildPromptBlock(cols, display);
+    const rawHeader = resolveHeader();
+    const hasHeader = rawHeader !== undefined;
+    const configuredHeader = rawHeader?.replace(/[\r\n]+$/g, "") ?? "";
+    const headerRows = hasHeader ? countDisplayRows(configuredHeader, cols) : 0;
+    const renderedHeader = configuredHeader
+      ? useColor && !configuredHeader.includes("\x1b[")
+        ? `${ANSI.dim}${configuredHeader}${ANSI.reset}`
+        : configuredHeader
+      : "";
+    let frame = hasHeader
+      ? `${renderedHeader}\n${buildPromptBlock(cols, display)}`
+      : buildPromptBlock(cols, display);
 
     const totalRows = countDisplayRows(
       `${" ".repeat(promptVisibleLen)}${display}`,
@@ -598,7 +614,7 @@ export function createInteractivePrompt(
 
     const beforeCursor = `${" ".repeat(promptVisibleLen)}${display.slice(0, cursorOffset)}`;
     const beforeLines = beforeCursor.split("\n");
-    let targetRow = showBorder ? 1 : 0;
+    let targetRow = headerRows + (showBorder ? 1 : 0);
     for (let i = 0; i < beforeLines.length - 1; i++) {
       targetRow += Math.max(
         1,
@@ -629,7 +645,7 @@ export function createInteractivePrompt(
       0,
     );
     const currentBottomRow =
-      (showBorder ? 1 + totalRows : totalRows - 1) + belowRows;
+      headerRows + (showBorder ? 1 + totalRows : totalRows - 1) + belowRows;
     const rowsUp = currentBottomRow - targetRow;
     if (rowsUp > 0) {
       frame += `\x1b[${rowsUp}A`;

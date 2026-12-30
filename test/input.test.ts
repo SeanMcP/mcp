@@ -31,6 +31,7 @@ import {
   type PromptResult,
 } from "../src/ui/input.ts";
 import { runInteractive } from "../src/ui/terminal.ts";
+import { stripAnsi } from "../src/ui/ansi.ts";
 
 /** Reads one submitted prompt, then stops the prompt like the old one-shot reader did. */
 async function readOnce(options: InteractivePromptOptions): Promise<PromptResult> {
@@ -408,6 +409,70 @@ describe("bracketed paste & image attachments", () => {
     assert.equal(res.text, "hi");
     const finalRender = chunks.join("");
     assert.ok(finalRender.includes(`${stroke}\n› hi\n${stroke}\n`));
+  });
+
+  it("updates a dynamic header without changing the draft or cursor", async () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 40;
+    output.isTTY = true;
+    output.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+    let header: string | undefined = "⠋ Loading...";
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+      border: true,
+      header: () => header,
+      footer: "session status",
+    });
+    prompt.start();
+    input.write("draft");
+    await waitForOutput(chunks, output, "› draft");
+    input.write("\x1b[D\x1b[D");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    chunks.length = 0;
+
+    header = "";
+    prompt.refresh();
+    const blankHeaderFrame = chunks.at(-1)!;
+    const blankRendered = stripAnsi(blankHeaderFrame);
+    assert.ok(!blankRendered.includes("Loading..."), JSON.stringify(blankRendered));
+    assert.ok(blankRendered.includes("› draft"), JSON.stringify(blankRendered));
+    assert.ok(blankRendered.includes("session status"), JSON.stringify(blankRendered));
+    assert.ok(
+      blankHeaderFrame.startsWith("\x1b[?2026h\x1b[?25l\x1b[2A\r\x1b[J\n─"),
+      JSON.stringify(blankHeaderFrame),
+    );
+    assert.ok(
+      blankHeaderFrame.includes("\x1b[2A\r\x1b[5C"),
+      JSON.stringify(blankHeaderFrame),
+    );
+
+    chunks.length = 0;
+    header = undefined;
+    prompt.refresh();
+    const noHeaderFrame = chunks.at(-1)!;
+    const noHeaderRendered = stripAnsi(noHeaderFrame);
+    assert.ok(noHeaderRendered.includes("› draft"), JSON.stringify(noHeaderRendered));
+    assert.ok(
+      noHeaderFrame.startsWith("\x1b[?2026h\x1b[?25l\x1b[2A\r\x1b[J─"),
+      JSON.stringify(noHeaderFrame),
+    );
+    assert.ok(
+      noHeaderFrame.includes("\x1b[2A\r\x1b[5C"),
+      JSON.stringify(noHeaderFrame),
+    );
+
+    const resultPromise = prompt.read();
+    input.write("\r");
+    assert.equal((await resultPromise).text, "draft");
+    prompt.stop();
   });
 
   it("moves cursor by words with PromptBuffer.moveWordLeft and moveWordRight", () => {
@@ -835,6 +900,123 @@ describe("bracketed paste & image attachments", () => {
       assert.equal(modelCalled, true);
     } finally {
       finishLoading();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("animates Loading... above the prompt while MCP servers connect and keeps a blank line when ready", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "mcp-interactive-test-"));
+    try {
+      const provider: Provider = {
+        name: "stub",
+        complete: async () => ({ content: "", toolCalls: [] }),
+      };
+      const agent = new Agent({
+        provider,
+        model: "stub-model",
+        tools: new ToolRegistry(),
+        context: {
+          agentsDir: dir,
+          cwd: dir,
+          settings: { ...DEFAULT_SETTINGS },
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        safety: new SafetyEvaluator({
+          provider,
+          model: "stub-model",
+          confidenceThreshold: 0.85,
+          enabled: false,
+        }),
+      });
+      const sessionStore = new SessionStore({ mcpDir: dir });
+      const session = sessionStore.create({
+        cwd: dir,
+        provider: "stub",
+        model: "stub-model",
+      });
+      const input = new PassThrough() as PassThrough & PromptInput;
+      input.isTTY = true;
+      input.setRawMode = () => {};
+      const chunks: string[] = [];
+      const output = new PassThrough() as PassThrough & PromptOutput;
+      output.columns = 80;
+      output.isTTY = true;
+      output.on("data", (chunk) => chunks.push(chunk.toString("utf8")));
+      let onStatusChange: (() => void) | undefined;
+      let connecting = true;
+
+      const repl = runInteractive(agent, {
+        commands: createDefaultCommandRegistry(),
+        sessionStore,
+        session,
+        resumed: false,
+        mcpServerCount: 1,
+        raw: true,
+        input,
+        output,
+        skipBanner: true,
+        getMcpStatuses: () => [
+          {
+            name: "late",
+            transport: "stdio",
+            connected: !connecting,
+            connecting,
+            toolCount: 0,
+            tools: [],
+          },
+        ],
+        onMcpStatusChange: (callback) => {
+          onStatusChange = callback;
+        },
+      });
+
+      await waitForOutput(chunks, output, "⠋ Loading...");
+      const firstLoadingFrame = stripAnsi(chunks.at(-1)!);
+      assert.ok(
+        firstLoadingFrame.includes("⠋ Loading...\n"),
+        JSON.stringify(firstLoadingFrame),
+      );
+      assert.ok(!firstLoadingFrame.includes("MCP servers"), JSON.stringify(firstLoadingFrame));
+      assert.ok(!firstLoadingFrame.includes("MCP connecting"), JSON.stringify(firstLoadingFrame));
+      const loadingRowCount = firstLoadingFrame.split("\n").length;
+
+      // Spinner animates to the next Braille frame while still connecting.
+      await waitForOutput(chunks, output, "⠙ Loading...");
+
+      input.write("draft");
+      await waitForOutput(chunks, output, "› draft");
+      chunks.length = 0;
+      connecting = false;
+      onStatusChange?.();
+
+      const readyFrame = chunks.at(-1)!;
+      const rendered = stripAnsi(readyFrame);
+      assert.ok(!rendered.includes("Loading..."), JSON.stringify(rendered));
+      assert.ok(!rendered.includes("MCP servers"), JSON.stringify(rendered));
+      assert.ok(
+        readyFrame.startsWith("\x1b[?2026h\x1b[?25l\x1b[2A\r\x1b[J\n─"),
+        JSON.stringify(readyFrame),
+      );
+      assert.ok(rendered.includes("› draft"), JSON.stringify(rendered));
+      assert.equal(
+        rendered.split("\n").length,
+        loadingRowCount,
+        "the header row must remain as a blank line after loading finishes",
+      );
+
+      // Verify the spinner timer stopped after loading finished.
+      chunks.length = 0;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      assert.equal(chunks.length, 0, "loading spinner should stop once connected");
+
+      input.write("\r");
+      await waitForOutput(chunks, output, "› ");
+      input.write("/exit\r");
+      await repl;
+    } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });

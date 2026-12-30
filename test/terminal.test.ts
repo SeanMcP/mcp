@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import { PassThrough } from "node:stream";
-import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
-import { Agent, type AgentHooks } from "../src/core/agent.ts";
-import { ProfileManager } from "../src/core/profiles.ts";
-import { SafetyEvaluator } from "../src/core/safety.ts";
-import { ToolRegistry } from "../src/tools/registry.ts";
-import type { Provider } from "../src/providers/types.ts";
+import type { AgentHooks } from "../src/core/agent.ts";
 import { stripAnsi } from "../src/ui/ansi.ts";
 import { createInteractivePrompt, type PromptInput, type PromptOutput } from "../src/ui/input.ts";
 import { createTurnHooks, printBanner } from "../src/ui/terminal.ts";
@@ -49,60 +44,13 @@ function renderHooks(
 }
 
 describe("start screen", () => {
-  it("prints only the session details", () => {
-    const provider: Provider = {
-      name: "openrouter",
-      complete: async () => ({ content: "", toolCalls: [] }),
-    };
-    const profiles = new ProfileManager({
-      providerClient: provider,
-      routerModel: "router/model",
-      config: {
-        defaultProfile: "default",
-        profiles: {
-          default: { default: { model: "profile/model", thinking: "high" } },
-        },
-      },
-    });
-    const agent = new Agent({
-      provider,
-      model: "openai/model",
-      context: {
-        agentsDir: "/tmp/agents",
-        cwd: "/tmp/project",
-        settings: { ...DEFAULT_SETTINGS },
-        instructions: [],
-        skills: [],
-        mcpServers: {},
-        customToolPaths: [],
-      },
-      tools: new ToolRegistry(),
-      safety: new SafetyEvaluator({
-        provider,
-        model: "safety/model",
-        confidenceThreshold: 0.85,
-        enabled: true,
-      }),
-      profiles,
-      reasoningEffort: "medium",
-    });
+  it("prints only the mcp header", () => {
     const output: string[] = [];
     const log = mock.method(console, "log", (line: string) => output.push(line));
 
     try {
-      printBanner(agent, true);
-      assert.deepEqual(output.map(stripAnsi), [
-        "MCP servers",
-        "/tmp/project · default · model (high)",
-      ]);
-
-      profiles.clearActiveProfile();
-      output.length = 0;
-      printBanner(agent, true);
-      assert.deepEqual(output.map(stripAnsi), [
-        "MCP servers",
-        "/tmp/project · model (medium)",
-      ]);
+      printBanner(true);
+      assert.deepEqual(output.map(stripAnsi), ["mcp"]);
     } finally {
       log.mock.restore();
     }
