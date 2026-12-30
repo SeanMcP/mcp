@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -56,6 +56,20 @@ describe("built-in tools", () => {
         shouldCheckSafety(writeTool, { path: "/etc/hosts" }, ctx),
         true,
       );
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("expands ~ to the home directory in file paths", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    const ctx = { cwd, skills: [] };
+    try {
+      assert.equal(shouldCheckSafety(writeTool, { path: "~/.zshrc" }, ctx), true);
+      assert.equal(shouldCheckSafety(editTool, { path: "~" }, ctx), true);
+
+      const readRes = await readTool.execute({ path: "~/" + "missing-mcp-file" }, ctx);
+      assert.match(readRes.output, new RegExp(join(homedir(), "missing-mcp-file")));
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

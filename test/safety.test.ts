@@ -93,6 +93,16 @@ describe("safety decision model", () => {
     assert.equal(tryFastAllowCommand("git remote add origin https://x"), null);
   });
 
+  it("does not fast-allow git commands that write files or create refs", () => {
+    assert.equal(tryFastAllowCommand("git diff --output=/tmp/x"), null);
+    assert.equal(tryFastAllowCommand("git log --output ../../.zshrc"), null);
+    assert.equal(tryFastAllowCommand("git branch new-branch"), null);
+    assert.equal(tryFastAllowCommand("git tag v9"), null);
+    assert.equal(tryFastAllowCommand("git branch")?.action, "allow");
+    assert.equal(tryFastAllowCommand("git branch -a")?.action, "allow");
+    assert.equal(tryFastAllowCommand("git tag --list")?.action, "allow");
+  });
+
   it("passes user request and harness directories to the safety model", async () => {
     let capturedSystemPrompt = "";
     let capturedUserPrompt = "";

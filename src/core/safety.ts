@@ -88,6 +88,18 @@ const GIT_READONLY_SUBCOMMANDS = new Set([
   "ls-files",
 ]);
 
+const GIT_REF_LIST_FLAGS = new Set([
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-l",
+  "--list",
+  "-v",
+  "-vv",
+  "--show-current",
+]);
+
 /**
  * Split a simple shell command string into whitespace-separated tokens while
  * supporting basic `'...'` and `"..."` quoting. Returns null if any shell
@@ -167,10 +179,15 @@ export function tryFastAllowCommand(command: string): SafetyAssessment | null {
     // Reject global git flags like -c / --exec-path / --git-dir before the subcommand
     const sub = rest[0];
     if (sub && GIT_READONLY_SUBCOMMANDS.has(sub)) {
-      // `git branch -d/-D/-m/-M` and `git tag -d` mutate refs
+      const subArgs = rest.slice(1);
+      // `--output` makes diff/log/show write to a file
+      if (subArgs.some((arg) => arg.startsWith("--output"))) {
+        return null;
+      }
+      // `git branch` and `git tag` only list refs with no args or listing flags
       if (
         (sub === "branch" || sub === "tag") &&
-        rest.slice(1).some((arg) => /^-[dDmM]|^--delete|^--move/.test(arg))
+        !subArgs.every((arg) => GIT_REF_LIST_FLAGS.has(arg))
       ) {
         return null;
       }
