@@ -73,7 +73,7 @@ Sessions are automatically saved to `~/.mcp/sessions/<id>.json` (override base d
 
 ## Model Profiles
 
-Profiles are stored in `~/.mcp/profiles.json` (override the base directory with `MCP_HOME`). Each profile requires a `default` model and may define `fast` and `best` models, with optional per-tier `thinking` settings:
+Profiles are stored in `~/.mcp/profiles.json` (override the base directory with `MCP_HOME`). Each profile requires a `default` model and may define `fast` and `best` models, optional per-tier `thinking` settings, and optional `instructions` for a planning, triage, feedback, or other custom mode:
 
 ```json
 {
@@ -83,7 +83,8 @@ Profiles are stored in `~/.mcp/profiles.json` (override the base directory with 
     "hybrid": {
       "fast": { "model": "provider/fast-model", "thinking": "low" },
       "default": { "model": "provider/default-model" },
-      "best": { "model": "provider/best-model", "thinking": "high" }
+      "best": { "model": "provider/best-model", "thinking": "high" },
+      "instructions": "Create a plan before editing, then verify every change."
     }
   }
 }
@@ -92,6 +93,8 @@ Profiles are stored in `~/.mcp/profiles.json` (override the base directory with 
 For multi-model profiles, `routerModel` classifies requests into a configured tier. The session ratchets upward: after moving to a stronger tier, later requests do not automatically move back down. A tier's optional `thinking` setting applies to normal and quick turns; tiers without one use the session reasoning effort. Classification is skipped for single-model profiles and after the session reaches its highest configured tier. Router failures suggest the `default` tier, subject to that ratchet.
 
 Use `--profile <id>` at startup or `/profile <id>` to switch, `/profile setup <id>` for interactive setup, and `/profile edit` to edit and hot-reload the file. `--model` or `/model <id>` creates a session-only override and detaches from the profile. `/quick` uses the profile's `fast` model when configured, otherwise its `default` model.
+
+Profile `instructions` are added to the system prompt for normal conversations and inherited by subagents. Switching or editing profiles refreshes them immediately; resuming a session uses the profile's current instructions. Quick questions and manual model overrides exclude profile instructions. Interactive profile setup preserves existing instructions; use `/profile edit` to change them.
 
 ## Memory
 

@@ -4,6 +4,7 @@ import type { MemoryEntry } from "./memory.ts";
 export function buildSystemPrompt(
   context: AgentsContext,
   loadedMemories: readonly MemoryEntry[] = [],
+  profileInstructions?: string,
 ): string {
   const sections: string[] = [
     [
@@ -21,6 +22,10 @@ export function buildSystemPrompt(
       (inst) => `### Instructions (${inst.source}: ${inst.path})\n${inst.content}`,
     );
     sections.push(`## Custom Instructions\n\n${blocks.join("\n\n")}`);
+  }
+
+  if (profileInstructions) {
+    sections.push(`## Profile Instructions\n\n${profileInstructions}`);
   }
 
   if (context.skills.length > 0) {

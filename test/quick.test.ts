@@ -172,6 +172,57 @@ test("/quick and /btw run on the profile's lowest model, leave main history inta
   }
 });
 
+test("runQuick excludes active profile instructions without changing the main prompt", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-quick-profile-instructions-"));
+  try {
+    let request: CompletionRequest | undefined;
+    const provider: Provider = {
+      name: "openrouter",
+      async complete(req: CompletionRequest): Promise<CompletionResponse> {
+        request = req;
+        return { content: "quick answer", toolCalls: [] };
+      },
+    };
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "model/router",
+      config: {
+        defaultProfile: "planning",
+        profiles: {
+          planning: {
+            default: { model: "model/default" },
+            instructions: "Always produce a detailed implementation plan.",
+          },
+        },
+      },
+    });
+    const agent = new Agent({
+      provider,
+      model: "model/default",
+      context: createTestContext(dir),
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "model/router",
+        confidenceThreshold: 0.85,
+        enabled: false,
+      }),
+      profiles,
+    });
+
+    assert.match(agent.getMessages()[0].content, /Always produce a detailed implementation plan\./);
+    await agent.runQuick("What is a mutex?");
+
+    assert.ok(request);
+    assert.doesNotMatch(request.messages[0].content, /## Profile Instructions/);
+    assert.doesNotMatch(request.messages[0].content, /Always produce a detailed implementation plan\./);
+    assert.match(request.messages[0].content, /answer directly and completely/i);
+    assert.match(agent.getMessages()[0].content, /Always produce a detailed implementation plan\./);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("runQuick explicitly requests a direct answer without changing the saved prompt", async () => {
   const dir = await mkdtemp(join(tmpdir(), "mcp-quick-direct-answer-"));
   try {

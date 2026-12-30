@@ -405,6 +405,7 @@ test("loadProfilesConfig seeds default profile, round-trips thinking, and parseP
           fast: { model: "mistralai/mistral-5-flash", thinking: "low" },
           default: { model: "mistralai/mistral-large-4-0" },
           best: { model: "google/pro", thinking: "high" },
+          instructions: "Plan before editing and verify every change.",
         },
       },
     };
@@ -422,6 +423,175 @@ test("loadProfilesConfig seeds default profile, round-trips thinking, and parseP
       /missing a valid "default"/,
     );
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("profile instructions refresh the system prompt on switches, edits, and model overrides", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-profile-instructions-test-"));
+  const prevMcpHome = process.env.MCP_HOME;
+  process.env.MCP_HOME = dir;
+  try {
+    const { provider } = createFakeProvider([]);
+    const initial: ProfilesConfig = {
+      defaultProfile: "planning",
+      profiles: {
+        planning: {
+          default: { model: "model/planning" },
+          instructions: "Create a plan before making changes.",
+        },
+        triage: {
+          default: { model: "model/triage" },
+          instructions: "Classify the request and suggest next actions.",
+        },
+      },
+    };
+    await saveProfilesConfig(initial, { mcpDir: dir });
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "model/router",
+      config: initial,
+    });
+    const agent = new Agent({
+      provider,
+      model: "model/planning",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "model/router",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+      profiles,
+    });
+    const session = new SessionStore({ mcpDir: dir }).create({
+      cwd: dir,
+      provider: "fake",
+      model: agent.model,
+      profile: "planning",
+    });
+    const ctx = {
+      agent,
+      sessionStore: new SessionStore({ mcpDir: dir }),
+      getSession: () => session,
+      setSession: () => {},
+      write: () => {},
+      exit: () => {},
+    };
+    const commands = createDefaultCommandRegistry([]);
+    const systemPrompt = () => agent.getMessages()[0].content;
+
+    assert.match(systemPrompt(), /## Profile Instructions\n\nCreate a plan before making changes\./);
+    assert.equal(agent.getConversationMessages().length, 0);
+
+    await commands.dispatch("/profile triage", ctx);
+    assert.match(systemPrompt(), /Classify the request and suggest next actions\./);
+    assert.doesNotMatch(systemPrompt(), /Create a plan before making changes\./);
+
+    await saveProfilesConfig({
+      ...initial,
+      profiles: {
+        ...initial.profiles,
+        triage: {
+          ...initial.profiles.triage,
+          instructions: "Ask for impact and urgency before prioritizing.",
+        },
+      },
+    }, { mcpDir: dir });
+    await commands.dispatch("/profile triage", ctx);
+    assert.match(systemPrompt(), /Ask for impact and urgency before prioritizing\./);
+    assert.doesNotMatch(systemPrompt(), /Classify the request and suggest next actions\./);
+
+    await commands.dispatch("/model model/manual", ctx);
+    assert.doesNotMatch(systemPrompt(), /## Profile Instructions/);
+
+    profiles.selectProfile("planning");
+    agent.refreshProfileInstructions();
+    agent.loadMessages([{ role: "user", content: "saved question" }]);
+    assert.match(systemPrompt(), /Create a plan before making changes\./);
+    assert.equal(agent.getConversationMessages().length, 1);
+
+    agent.clear();
+    assert.match(systemPrompt(), /Create a plan before making changes\./);
+    assert.equal(agent.getConversationMessages().length, 0);
+  } finally {
+    if (prevMcpHome === undefined) delete process.env.MCP_HOME;
+    else process.env.MCP_HOME = prevMcpHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("/profile setup preserves instructions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-profile-setup-instructions-"));
+  const prevMcpHome = process.env.MCP_HOME;
+  process.env.MCP_HOME = dir;
+  try {
+    const { provider } = createFakeProvider([]);
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "model/router",
+      config: {
+        defaultProfile: "planning",
+        profiles: {
+          planning: {
+            default: { model: "model/old" },
+            instructions: "Keep this mode instruction.",
+          },
+        },
+      },
+    });
+    const agent = new Agent({
+      provider,
+      model: "model/old",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "model/router",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+      profiles,
+    });
+    const session = new SessionStore({ mcpDir: dir }).create({
+      cwd: dir,
+      provider: "fake",
+      model: agent.model,
+      profile: "planning",
+    });
+    const answers = ["model/new", "", "", "n"];
+    await createDefaultCommandRegistry([]).dispatch("/profile setup planning", {
+      agent,
+      sessionStore: new SessionStore({ mcpDir: dir }),
+      getSession: () => session,
+      setSession: () => {},
+      write: () => {},
+      ask: async () => answers.shift() ?? "",
+      exit: () => {},
+    });
+
+    assert.equal(profiles.profiles.planning.instructions, "Keep this mode instruction.");
+    assert.match(agent.getMessages()[0].content, /Keep this mode instruction\./);
+  } finally {
+    if (prevMcpHome === undefined) delete process.env.MCP_HOME;
+    else process.env.MCP_HOME = prevMcpHome;
     await rm(dir, { recursive: true, force: true });
   }
 });

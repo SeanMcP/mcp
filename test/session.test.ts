@@ -7,6 +7,7 @@ import { buildReloadArgs } from "../src/cli.ts";
 import { createDefaultCommandRegistry } from "../src/commands/index.ts";
 import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
 import { Agent } from "../src/core/agent.ts";
+import { ProfileManager } from "../src/core/profiles.ts";
 import { SafetyEvaluator } from "../src/core/safety.ts";
 import {
   deriveSessionTitle,
@@ -262,6 +263,81 @@ describe("sessions (~/.mcp/sessions)", () => {
       assert.match(selectionPrompt, /number or ID/i);
       assert.equal(activeSession.id, "session-5");
       assert.equal(agent.getConversationMessages()[0]?.content, "Prompt 5");
+    } finally {
+      await rm(mcpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the restored profile's current instructions when resuming", async () => {
+    const mcpDir = await mkdtemp(join(tmpdir(), "mcp-resume-profile-instructions-"));
+    try {
+      const store = new SessionStore({ mcpDir });
+      const saved = store.create({
+        id: "planning-session",
+        cwd: mcpDir,
+        provider: "mock",
+        model: "model/planning",
+        profile: "planning",
+      });
+      saved.messages = [{ role: "user", content: "earlier question" }];
+      await store.save(saved);
+
+      const profiles = new ProfileManager({
+        providerClient: mockProvider,
+        routerModel: "model/router",
+        config: {
+          defaultProfile: "default",
+          profiles: {
+            default: { default: { model: "model/default" } },
+            planning: {
+              default: { model: "model/planning" },
+              instructions: "Use the current planning instructions.",
+            },
+          },
+        },
+      });
+      const agent = new Agent({
+        provider: mockProvider,
+        model: "model/default",
+        context: {
+          agentsDir: mcpDir,
+          cwd: mcpDir,
+          settings: DEFAULT_SETTINGS,
+          instructions: [],
+          skills: [],
+          mcpServers: {},
+          customToolPaths: [],
+        },
+        tools: new ToolRegistry(),
+        safety: new SafetyEvaluator({
+          provider: mockProvider,
+          model: "safety",
+          confidenceThreshold: 0.85,
+          enabled: false,
+        }),
+        profiles,
+      });
+      let activeSession = store.create({
+        cwd: mcpDir,
+        provider: "mock",
+        model: "model/default",
+        profile: "default",
+      });
+
+      await createDefaultCommandRegistry().dispatch("/resume planning-session", {
+        agent,
+        sessionStore: store,
+        getSession: () => activeSession,
+        setSession: (next) => {
+          activeSession = next;
+        },
+        write: () => {},
+        exit: () => {},
+      });
+
+      assert.equal(agent.model, "model/planning");
+      assert.match(agent.getMessages()[0].content, /Use the current planning instructions\./);
+      assert.equal(agent.getConversationMessages()[0]?.content, "earlier question");
     } finally {
       await rm(mcpDir, { recursive: true, force: true });
     }

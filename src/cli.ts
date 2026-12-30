@@ -294,7 +294,6 @@ async function main(): Promise<void> {
   }
 
   if (session) {
-    agent.loadMessages(session.messages);
     if (!args.model && !args.profile) {
       if (session.profile) {
         const restored = profiles.restoreSession(session.profile, session.model);
@@ -309,6 +308,7 @@ async function main(): Promise<void> {
         agent.model = session.model;
       }
     }
+    agent.loadMessages(session.messages);
   } else {
     session = sessionStore.create({
       cwd: context.cwd,

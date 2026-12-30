@@ -34,6 +34,7 @@ export const modelCommand: SlashCommand = {
       if (ctx.agent.profiles?.activeProfileName) {
         ctx.agent.profiles.clearActiveProfile();
       }
+      ctx.agent.refreshProfileInstructions();
       ctx.write(
         `Switched model for this session to ${ctx.agent.provider.name}/${ctx.agent.model} (session override; use /profile to save setups).`,
       );

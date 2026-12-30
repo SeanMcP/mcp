@@ -143,6 +143,7 @@ export const profileCommand: SlashCommand = {
       try {
         const parsed = parseProfilesConfig(raw);
         manager.reload(parsed);
+        ctx.agent.refreshProfileInstructions();
         const active = manager.getActiveProfile();
         const session = ctx.getSession();
         if (active && manager.activeProfileName) {
@@ -280,9 +281,11 @@ export const profileCommand: SlashCommand = {
         ...(picked.fast ? { fast: picked.fast } : {}),
         default: picked.default!,
         ...(picked.best ? { best: picked.best } : {}),
+        ...(existing?.instructions ? { instructions: existing.instructions } : {}),
       };
       manager.profiles[profileName] = nextProfile;
       manager.selectProfile(profileName);
+      ctx.agent.refreshProfileInstructions();
       ctx.agent.model = nextProfile.default.model;
       const session = ctx.getSession();
       session.profile = profileName;
@@ -340,6 +343,7 @@ export const profileCommand: SlashCommand = {
       return;
     }
     manager.selectProfile(targetName);
+    ctx.agent.refreshProfileInstructions();
 
     ctx.agent.model = targetProfile.default.model;
     const session = ctx.getSession();

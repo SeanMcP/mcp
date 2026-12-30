@@ -34,6 +34,7 @@ export interface ModelProfile {
   default: ProfileModelSpec;
   fast?: ProfileModelSpec;
   best?: ProfileModelSpec;
+  instructions?: string;
 }
 
 export interface ProfilesConfig {
@@ -87,10 +88,13 @@ export function normalizeProfile(value: unknown): ModelProfile | null {
   if (!defaultSpec) return null;
   const fast = normalizeModelSpec(obj.fast) ?? undefined;
   const best = normalizeModelSpec(obj.best) ?? undefined;
+  const instructions =
+    typeof obj.instructions === "string" ? obj.instructions.trim() : "";
   return {
     ...(fast ? { fast } : {}),
     default: defaultSpec,
     ...(best ? { best } : {}),
+    ...(instructions ? { instructions } : {}),
   };
 }
 

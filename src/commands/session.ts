@@ -149,7 +149,6 @@ export const resumeCommand: SlashCommand = {
       ctx.write(`Session "${sessionRef}" not found (or ambiguous prefix).`);
       return;
     }
-    ctx.agent.loadMessages(loaded.messages);
     if (loaded.profile && ctx.agent.profiles) {
       const restored = ctx.agent.profiles.restoreSession(
         loaded.profile,
@@ -165,6 +164,7 @@ export const resumeCommand: SlashCommand = {
       ctx.agent.profiles?.clearActiveProfile();
       ctx.agent.model = loaded.model;
     }
+    ctx.agent.loadMessages(loaded.messages);
     ctx.setSession(loaded);
     ctx.write(
       `Resumed session ${loaded.id} ("${loaded.title}", ${loaded.messages.length} messages).`,

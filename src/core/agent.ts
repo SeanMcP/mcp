@@ -145,6 +145,16 @@ export class Agent {
     requests: 0,
   };
 
+  private buildPrompt(includeProfileInstructions = true): string {
+    return buildSystemPrompt(
+      this.context,
+      this.loadedMemories,
+      includeProfileInstructions
+        ? this.profiles?.getActiveProfile()?.instructions
+        : undefined,
+    );
+  }
+
   constructor(options: AgentOptions) {
     this.provider = options.provider;
     this.model = options.model;
@@ -160,7 +170,7 @@ export class Agent {
     this.waitForTools = options.waitForTools;
     this.approvals = options.approvals ?? [];
     this.messages = [
-      { role: "system", content: buildSystemPrompt(this.context) },
+      { role: "system", content: this.buildPrompt() },
     ];
   }
 
@@ -273,7 +283,7 @@ export class Agent {
     this.messages = [
       {
         role: "system",
-        content: buildSystemPrompt(this.context, this.loadedMemories),
+        content: this.buildPrompt(),
       },
       {
         role: "user",
@@ -294,8 +304,12 @@ export class Agent {
     };
   }
 
+  refreshProfileInstructions(): void {
+    this.refreshSystemPrompt();
+  }
+
   private refreshSystemPrompt(): void {
-    const prompt = buildSystemPrompt(this.context, this.loadedMemories);
+    const prompt = this.buildPrompt();
     if (this.messages[0]?.role === "system") {
       this.messages[0] = { role: "system", content: prompt };
     } else {
@@ -356,7 +370,7 @@ export class Agent {
     this.messages = [
       {
         role: "system",
-        content: buildSystemPrompt(this.context, this.loadedMemories),
+        content: this.buildPrompt(),
       },
       ...messages.filter((m) => m.role !== "system"),
     ];
@@ -368,7 +382,7 @@ export class Agent {
     this.messages = [
       {
         role: "system",
-        content: buildSystemPrompt(this.context, this.loadedMemories),
+        content: this.buildPrompt(),
       },
     ];
   }
@@ -653,13 +667,13 @@ export class Agent {
       content: userInput,
       ...(images && images.length > 0 ? { images } : {}),
     };
-    const [systemMessage, ...conversationMessages] = this.messages;
+    const [, ...conversationMessages] = this.messages;
     const quickInstruction =
       "This is a quick, tool-less question. Answer directly and completely in this response using only the conversation and user-provided context. Do not say you will inspect files or use tools, and do not defer the answer to a later turn.";
     const requestMessages: Message[] = [
       {
         role: "system",
-        content: `${systemMessage?.content ?? ""}\n\n${quickInstruction}`,
+        content: `${this.buildPrompt(false)}\n\n${quickInstruction}`,
       },
       ...conversationMessages,
       userMessage,

@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { DEFAULT_SETTINGS } from "../src/config/agents-dir.ts";
 import { Agent } from "../src/core/agent.ts";
+import { ProfileManager } from "../src/core/profiles.ts";
 import { SafetyEvaluator } from "../src/core/safety.ts";
 import { createSubagentTool } from "../src/core/subagent.ts";
 import type { CompletionRequest, Provider } from "../src/providers/types.ts";
@@ -182,6 +183,19 @@ describe("subagent tool", () => {
       const tools = new ToolRegistry();
       tools.registerAll(createBuiltinTools());
 
+      const profiles = new ProfileManager({
+        providerClient: provider,
+        routerModel: "model/router",
+        config: {
+          defaultProfile: "planning",
+          profiles: {
+            planning: {
+              default: { model: "main-model" },
+              instructions: "Return a concise implementation plan.",
+            },
+          },
+        },
+      });
       const agent = new Agent({
         provider,
         model: "main-model",
@@ -201,6 +215,7 @@ describe("subagent tool", () => {
           confidenceThreshold: 0.85,
           enabled: false,
         }),
+        profiles,
       });
       agent.loadMemories([
         {
@@ -220,6 +235,7 @@ describe("subagent tool", () => {
       assert.equal(childSystemPrompts.length, 2);
       for (const sys of childSystemPrompts) {
         assert.match(sys, /Always use pnpm\./);
+        assert.match(sys, /## Profile Instructions\n\nReturn a concise implementation plan\./);
       }
     } finally {
       await rm(cwd, { recursive: true, force: true });
