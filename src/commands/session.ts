@@ -139,7 +139,21 @@ export const resumeCommand: SlashCommand = {
       return;
     }
     ctx.agent.loadMessages(loaded.messages);
-    if (loaded.model) ctx.agent.model = loaded.model;
+    if (loaded.profile && ctx.agent.profiles) {
+      const restored = ctx.agent.profiles.restoreSession(
+        loaded.profile,
+        loaded.model,
+      );
+      if (restored) {
+        ctx.agent.model = loaded.model || restored.default.model;
+      } else if (loaded.model) {
+        ctx.agent.profiles.clearActiveProfile();
+        ctx.agent.model = loaded.model;
+      }
+    } else if (loaded.model) {
+      ctx.agent.profiles?.clearActiveProfile();
+      ctx.agent.model = loaded.model;
+    }
     ctx.setSession(loaded);
     ctx.write(
       `Resumed session ${loaded.id} ("${loaded.title}", ${loaded.messages.length} messages).`,
@@ -155,6 +169,7 @@ export const newSessionCommand: SlashCommand = {
       cwd: ctx.agent.context.cwd,
       provider: ctx.agent.provider.name,
       model: ctx.agent.model,
+      profile: ctx.agent.profiles?.activeProfileName ?? undefined,
     });
     ctx.agent.clear();
     if (ctx.agent.memoryStore) {
@@ -176,6 +191,7 @@ export const privateSessionCommand: SlashCommand = {
       cwd: ctx.agent.context.cwd,
       provider: ctx.agent.provider.name,
       model: ctx.agent.model,
+      profile: ctx.agent.profiles?.activeProfileName ?? undefined,
     });
     ctx.agent.clear();
     ctx.agent.clearMemories();

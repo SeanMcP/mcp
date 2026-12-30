@@ -16,7 +16,7 @@ import type {
 } from "../tools/types.ts";
 import type { MemoryEntry, MemoryStore } from "./memory.ts";
 import { buildSystemPrompt } from "./prompt.ts";
-import type { ModelRouter, RouteDecision } from "./router.ts";
+import type { ProfileManager, RouteDecision } from "./profiles.ts";
 import type { SafetyAssessment, SafetyEvaluator } from "./safety.ts";
 
 export type ApprovalDecision = "allow" | "deny" | "always";
@@ -78,7 +78,7 @@ export interface AgentOptions {
   context: AgentsContext;
   tools: ToolRegistry;
   safety: SafetyEvaluator;
-  router?: ModelRouter;
+  profiles?: ProfileManager;
   memoryStore?: MemoryStore;
   reasoningEffort?: ReasoningEffort;
   maxToolIterations?: number;
@@ -113,7 +113,7 @@ export class Agent {
   readonly context: AgentsContext;
   readonly tools: ToolRegistry;
   readonly safety: SafetyEvaluator;
-  readonly router?: ModelRouter;
+  readonly profiles?: ProfileManager;
   readonly memoryStore?: MemoryStore;
   readonly maxToolIterations: number;
   private readonly getDirectUserPromptsOverride?: () => readonly string[];
@@ -137,7 +137,7 @@ export class Agent {
     this.context = options.context;
     this.tools = options.tools;
     this.safety = options.safety;
-    this.router = options.router;
+    this.profiles = options.profiles;
     this.memoryStore = options.memoryStore;
     this.maxToolIterations =
       options.maxToolIterations ?? options.context.settings.maxToolIterations;
@@ -337,7 +337,7 @@ export class Agent {
   }
 
   clear(): void {
-    this.router?.reset();
+    this.profiles?.reset();
     this.messages = [
       {
         role: "system",
@@ -352,8 +352,8 @@ export class Agent {
     signal?: AbortSignal,
     images?: ImageAttachment[],
   ): Promise<string> {
-    if (this.router?.enabled) {
-      const decision = await this.router.route(userInput, {
+    if (this.profiles?.activeProfileName) {
+      const decision = await this.profiles.route(userInput, {
         signal,
         conversationLength: this.getConversationMessages().length,
       });

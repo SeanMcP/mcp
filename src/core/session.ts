@@ -10,6 +10,7 @@ export interface SessionData {
   cwd: string;
   provider: string;
   model: string;
+  profile?: string;
   createdAt: string;
   updatedAt: string;
   messages: Message[];
@@ -95,6 +96,7 @@ export class SessionStore {
     cwd: string;
     provider: string;
     model: string;
+    profile?: string;
     id?: string;
   }): SessionData {
     const now = new Date().toISOString();
@@ -104,6 +106,7 @@ export class SessionStore {
       cwd: init.cwd,
       provider: init.provider,
       model: init.model,
+      ...(init.profile ? { profile: init.profile } : {}),
       createdAt: now,
       updatedAt: now,
       messages: [],

@@ -92,9 +92,9 @@ export function createSubagentTool(options: SubagentToolOptions): Tool {
         context: options.parent.context,
         tools: childTools,
         safety: options.parent.safety,
-        router:
-          !explicitModel && options.parent.router?.enabled
-            ? options.parent.router.fork()
+        profiles:
+          !explicitModel && options.parent.profiles?.activeProfileName
+            ? options.parent.profiles.fork()
             : undefined,
         memoryStore: mode === "full" ? options.parent.memoryStore : undefined,
         reasoningEffort: options.parent.reasoningEffort,

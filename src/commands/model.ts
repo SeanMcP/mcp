@@ -1,6 +1,5 @@
 import {
   normalizePreferredModelProviders,
-  updateDefaultModelSetting,
   updateDefaultThinkingSetting,
   updatePreferredModelProvidersSetting,
   updateThinkingDisplaySetting,
@@ -27,35 +26,17 @@ export const modelCommand: SlashCommand = {
     },
   ],
   async run(args, ctx) {
-    const switchModel = async (targetModel: string) => {
+    const switchModel = (targetModel: string) => {
       ctx.agent.model = targetModel;
       const session = ctx.getSession();
       session.model = targetModel;
-      if (ctx.agent.router?.enabled) {
-        ctx.agent.router.enabled = false;
-        ctx.agent.router.reset();
-        ctx.write("Smart routing paused for this session (manual model override).");
+      session.profile = undefined;
+      if (ctx.agent.profiles?.activeProfileName) {
+        ctx.agent.profiles.clearActiveProfile();
       }
       ctx.write(
-        `Switched model for this session to ${ctx.agent.provider.name}/${ctx.agent.model}`,
+        `Switched model for this session to ${ctx.agent.provider.name}/${ctx.agent.model} (session override; use /profile to save setups).`,
       );
-
-      if (ctx.ask && targetModel !== ctx.agent.context.settings.defaultModel) {
-        const answer = (
-          await ctx.ask(
-            `Update default model for mcp to "${targetModel}"? [y/N] `,
-          )
-        )
-          .trim()
-          .toLowerCase();
-        if (answer === "y" || answer === "yes") {
-          const settingsPath = await updateDefaultModelSetting(targetModel, {
-            agentsDir: ctx.agent.context.agentsDir,
-          });
-          ctx.agent.context.settings.defaultModel = targetModel;
-          ctx.write(`Updated default model in ${settingsPath} to ${targetModel}`);
-        }
-      }
     };
 
     const trimmed = args.trim();
@@ -213,7 +194,7 @@ export const modelCommand: SlashCommand = {
         return;
       }
 
-      await switchModel(pickByNumber(picked, shown.map((m) => m.id)));
+      switchModel(pickByNumber(picked, shown.map((m) => m.id)));
       return;
     }
 
@@ -236,7 +217,7 @@ export const modelCommand: SlashCommand = {
       targetModel = entered;
     }
 
-    await switchModel(targetModel);
+    switchModel(targetModel);
   },
 };
 

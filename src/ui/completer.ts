@@ -104,11 +104,11 @@ export function getSlashCompletions(
 }
 
 export interface CompleterOptions {
-  /** Return available model IDs (e.g. from OpenRouter) for /route and /model completion. */
+  /** Return available model IDs (e.g. from OpenRouter) for /model completion. */
   getModels?: () => Promise<string[]> | string[];
+  /** Return configured profile names for /profile completion. */
+  getProfiles?: () => string[];
 }
-
-const ROUTING_TIER_NAMES = ["fast", "balanced", "heavy"];
 
 async function resolveModels(options: CompleterOptions): Promise<string[]> {
   if (!options.getModels) return [];
@@ -135,56 +135,23 @@ async function getDynamicSlashCompletions(
   const current = trailingSpace ? "" : tokens[tokens.length - 1];
   const argCount = trailingSpace ? tokens.length : tokens.length - 1;
 
-  // /route set <tier> [<model-id>]
-  if (cmd === "route" && tokens[1]?.toLowerCase() === "set") {
-    if (argCount === 2) {
+  // /profile <id> and /profile setup <id> (plus /p alias)
+  if ((cmd === "profile" || cmd === "p") && options.getProfiles) {
+    const isSelect = argCount === 1;
+    const isSetup = argCount === 2 && tokens[1]?.toLowerCase() === "setup";
+    if (isSelect || isSetup) {
+      const profiles = options.getProfiles();
       const prefix = current.toLowerCase();
-      const items = ROUTING_TIER_NAMES.filter((t) => t.startsWith(prefix)).map(
-        (t) => ({
-          label: t,
-          insertText: `${t} `,
-        }),
-      );
-      return { items, substring: current };
-    }
-    if (argCount === 3 && options.getModels) {
-      const models = await resolveModels(options);
-      const prefix = current.toLowerCase();
-      const items = models
-        .filter((m) => m.toLowerCase().startsWith(prefix))
-        .map((m) => ({ label: m, insertText: m }));
-      return { items, substring: current };
+      const items = profiles
+        .filter((p) => p.toLowerCase().startsWith(prefix))
+        .map((p) => ({ label: p, insertText: p }));
+      if (items.length > 0) {
+        return { items, substring: current };
+      }
     }
   }
 
-  // /route model <model-id>
-  if (cmd === "route" && tokens[1]?.toLowerCase() === "model" && argCount === 2 && options.getModels) {
-    const models = await resolveModels(options);
-    const prefix = current.toLowerCase();
-    const items = models
-      .filter((m) => m.toLowerCase().startsWith(prefix))
-      .map((m) => ({ label: m, insertText: m }));
-    return { items, substring: current };
-  }
-
-  // /route setup <provider>
-  if (cmd === "route" && tokens[1]?.toLowerCase() === "setup" && argCount === 2 && options.getModels) {
-    const models = await resolveModels(options);
-    const providers = [
-      ...new Set(
-        models
-          .map((m) => m.split("/")[0]?.toLowerCase())
-          .filter((p): p is string => Boolean(p)),
-      ),
-    ].sort();
-    const prefix = current.toLowerCase();
-    const items = providers
-      .filter((p) => p.startsWith(prefix))
-      .map((p) => ({ label: p, insertText: p }));
-    return { items, substring: current };
-  }
-
-  // /model <model-id> (when not matching a subcommand prefix or when containing "/")
+  // /model <model-id>
   if ((cmd === "model" || cmd === "m") && argCount === 1 && options.getModels) {
     const models = await resolveModels(options);
     const prefix = current.toLowerCase();
@@ -201,7 +168,7 @@ async function getDynamicSlashCompletions(
 
 /**
  * Create a readline-compatible `completer` function supporting both:
- * - `/command` (and subcommand / model ID) completion via `commands`
+ * - `/command` (and subcommand / profile / model ID) completion via `commands`
  * - `@path` file/directory completion relative to `cwd`
  */
 export function createAtCompleter(
@@ -214,10 +181,17 @@ export function createAtCompleter(
   return async (line: string): Promise<[string[], string]> => {
     if (commands && /^\s*\//.test(line) && !/(?:^|\s)@[^\s]*$/.test(line)) {
       const { items, substring } = getSlashCompletions(commands, line);
+      const dynamic = await getDynamicSlashCompletions(line, options);
+      if (items.length > 0 && dynamic && dynamic.items.length > 0 && dynamic.substring === substring) {
+        const merged = [
+          ...items.map((item) => item.insertText),
+          ...dynamic.items.map((item) => item.insertText),
+        ];
+        return [[...new Set(merged)], substring];
+      }
       if (items.length > 0) {
         return [items.map((item) => item.insertText), substring];
       }
-      const dynamic = await getDynamicSlashCompletions(line, options);
       if (dynamic && dynamic.items.length > 0) {
         return [dynamic.items.map((item) => item.insertText), dynamic.substring];
       }

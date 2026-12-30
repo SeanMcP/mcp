@@ -6,7 +6,7 @@ import { loadAgentsContext, resolveApiKey } from "./config/agents-dir.ts";
 import { createDefaultCommandRegistry } from "./commands/index.ts";
 import { Agent } from "./core/agent.ts";
 import { MemoryStore } from "./core/memory.ts";
-import { loadRoutingConfig, ModelRouter } from "./core/router.ts";
+import { loadProfilesConfig, ProfileManager } from "./core/profiles.ts";
 import { SafetyEvaluator } from "./core/safety.ts";
 import { SessionStore, type SessionData } from "./core/session.ts";
 import { createSubagentTool } from "./core/subagent.ts";
@@ -24,6 +24,7 @@ import {
 interface CliArgs {
   prompt?: string;
   model?: string;
+  profile?: string;
   provider?: string;
   thinking?: ReasoningEffort;
   safetyModel?: string;
@@ -69,6 +70,8 @@ function parseArgs(argv: string[]): CliArgs {
       result.resume = argv[++i];
     } else if ((arg === "-m" || arg === "--model") && argv[i + 1]) {
       result.model = argv[++i];
+    } else if (arg === "--profile" && argv[i + 1]) {
+      result.profile = argv[++i];
     } else if ((arg === "-p" || arg === "--provider") && argv[i + 1]) {
       result.provider = argv[++i];
     } else if (arg === "--thinking" && argv[i + 1]) {
@@ -98,7 +101,8 @@ Usage:
   echo "<prompt>" | mcp       Run from piped stdin
 
 Options:
-  -m, --model <id>            Override model (default from ~/.agents/settings.json or ~/.pi/agent/settings.json)
+  --profile <id>              Start with a named profile from ~/.mcp/profiles.json
+  -m, --model <id>            Override model for this session (detaches from named profile)
   -p, --provider <name>       Override provider (default: openrouter)
   --thinking <level>          Reasoning effort: off|low|medium|high|xhigh (default: low)
   -r, --resume <id|latest>    Resume a saved session by ID, prefix, or "latest"
@@ -213,23 +217,43 @@ async function main(): Promise<void> {
     enabled: safetyEnabled,
   });
 
-  const routingConfig = await loadRoutingConfig();
-  const router = new ModelRouter({
+  const { config: profilesConfig } = await loadProfilesConfig({
+    fallbackModel: context.settings.defaultModel,
+    routerModel: safetyModel,
+    createIfMissing: true,
+  });
+  const profiles = new ProfileManager({
     providerClient: provider,
     routerModel: safetyModel,
-    config: routingConfig,
+    config: profilesConfig,
+    activeProfile: args.model ? null : undefined,
   });
+
+  if (args.profile && !args.model) {
+    const selected = profiles.selectProfile(args.profile);
+    if (!selected) {
+      console.error(
+        `Profile "${args.profile}" not found in ~/.mcp/profiles.json. Available: ${Object.keys(profiles.profiles).join(", ")}`,
+      );
+      cleanup();
+      process.exit(1);
+    }
+  }
+
+  const initialModel = args.model
+    ? args.model
+    : (profiles.getActiveProfile()?.default.model ?? modelName);
 
   const memoryStore = new MemoryStore();
   const inheritedMemories = await memoryStore.listInherited(context.cwd);
 
   const agent = new Agent({
     provider,
-    model: modelName,
+    model: initialModel,
     context,
     tools,
     safety,
-    router,
+    profiles,
     memoryStore,
     reasoningEffort: thinkingLevel,
   });
@@ -262,14 +286,26 @@ async function main(): Promise<void> {
 
   if (session) {
     agent.loadMessages(session.messages);
-    if (!args.model && session.model) {
-      agent.model = session.model;
+    if (!args.model && !args.profile) {
+      if (session.profile) {
+        const restored = profiles.restoreSession(session.profile, session.model);
+        if (restored) {
+          agent.model = session.model || restored.default.model;
+        } else if (session.model) {
+          profiles.clearActiveProfile();
+          agent.model = session.model;
+        }
+      } else if (session.model) {
+        profiles.clearActiveProfile();
+        agent.model = session.model;
+      }
     }
   } else {
     session = sessionStore.create({
       cwd: context.cwd,
       provider: providerName,
-      model: modelName,
+      model: agent.model,
+      profile: profiles.activeProfileName ?? undefined,
     });
   }
 
@@ -295,7 +331,8 @@ async function main(): Promise<void> {
         cleanup();
         await spawnReloadedProcess(reloadSessionId, {
           ...args,
-          model: agent.model,
+          model: agent.profiles?.activeProfileName ? undefined : agent.model,
+          profile: agent.profiles?.activeProfileName ?? undefined,
           thinking: agent.reasoningEffort,
           safetyModel: agent.safety.model,
           noSafety: !agent.safety.enabled,
@@ -309,6 +346,7 @@ async function main(): Promise<void> {
 
 export function buildReloadArgs(args: CliArgs, sessionId: string): string[] {
   const next: string[] = [];
+  if (args.profile) next.push("--profile", args.profile);
   if (args.model) next.push("--model", args.model);
   if (args.provider) next.push("--provider", args.provider);
   if (args.thinking) next.push("--thinking", args.thinking);

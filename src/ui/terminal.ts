@@ -77,8 +77,8 @@ export function printBanner(
   const safetyInfo = agent.safety.enabled
     ? `safety: ${agent.safety.model} (>=${agent.safety.confidenceThreshold})`
     : "safety: off";
-  const routeInfo = agent.router?.enabled
-    ? ` · route: ${agent.router.provider || "unconfigured"}`
+  const profileInfo = agent.profiles?.activeProfileName
+    ? ` · profile: ${agent.profiles.activeProfileName}`
     : "";
 
   const stats = [
@@ -108,7 +108,7 @@ export function printBanner(
   console.log(paint(ANSI.dim, `cwd: ${formatPath(context.cwd)}`));
   console.log(paint(ANSI.dim, sessionLabel));
   console.log(
-    paint(ANSI.dim, `${stats} · ${thinkingInfo} · ${safetyInfo}${routeInfo}`),
+    paint(ANSI.dim, `${stats} · ${thinkingInfo} · ${safetyInfo}${profileInfo}`),
   );
   console.log(
     paint(
@@ -512,6 +512,7 @@ async function persistSession(
   session.messages = messages;
   session.model = agent.model;
   session.provider = agent.provider.name;
+  session.profile = agent.profiles?.activeProfileName ?? undefined;
   await store.save(session);
 }
 
@@ -595,7 +596,10 @@ export async function runInteractive(
     }
   };
   const completer = (line: string) =>
-    createAtCompleter(agent.context.cwd, commands, { getModels: getModelIds })(
+    createAtCompleter(agent.context.cwd, commands, {
+      getModels: getModelIds,
+      getProfiles: () => Object.keys(agent.profiles?.profiles ?? {}).sort(),
+    })(
       line,
     );
   const suggest = (lineBeforeCursor: string) =>
@@ -707,7 +711,10 @@ export async function runInteractive(
     const location = gitSummary
       ? `${formatPath(agent.context.cwd)} ${gitSummary}`
       : formatPath(agent.context.cwd);
-    baseFooter = `${location} · ${agent.provider.name}:${agent.model} (${thinking})`;
+    const profilePart = agent.profiles?.activeProfileName
+      ? `${agent.profiles.activeProfileName} · `
+      : "";
+    baseFooter = `${location} · ${profilePart}${agent.provider.name}:${agent.model} (${thinking})`;
     persistentPrompt.refresh();
   };
 
@@ -829,6 +836,14 @@ export async function runInteractive(
           },
           ask: askInteractiveLine,
           askMemoryScope,
+          runInTerminal: async (fn) => {
+            persistentPrompt.suspend();
+            try {
+              await fn();
+            } finally {
+              persistentPrompt.resume();
+            }
+          },
           runPrompt: (prompt) => executeAgentTurn(prompt, images),
           exit: () => {
             running = false;

@@ -89,7 +89,7 @@ describe("@ tab completion", () => {
     }
   });
 
-  it("completes model IDs and routing tiers for /route and /model commands", async () => {
+  it("completes profile names and model IDs for /profile and /model commands", async () => {
     const commands = createDefaultCommandRegistry();
     const models = [
       "anthropic/claude-sonnet-4",
@@ -99,29 +99,17 @@ describe("@ tab completion", () => {
     ];
     const completer = createAtCompleter(process.cwd(), commands, {
       getModels: async () => models,
+      getProfiles: () => ["default", "google", "hybrid"],
     });
 
-    // /route set <tier>
-    assert.deepEqual(await completer("/route set "), [
-      ["fast ", "balanced ", "heavy "],
+    // /profile <tab> merges subcommands and configured profiles
+    assert.deepEqual(await completer("/profile "), [
+      ["setup ", "edit", "default", "google", "hybrid"],
       "",
     ]);
-    assert.deepEqual(await completer("/route set ba"), [["balanced "], "ba"]);
-
-    // /route set <tier> <model-id>
-    assert.deepEqual(await completer("/route set fast google/gemini-2.5-f"), [
-      ["google/gemini-2.5-flash", "google/gemini-2.5-flash-lite"],
-      "google/gemini-2.5-f",
-    ]);
-
-    // /route model <model-id>
-    assert.deepEqual(await completer("/route model anth"), [
-      ["anthropic/claude-sonnet-4"],
-      "anth",
-    ]);
-
-    // /route setup <provider>
-    assert.deepEqual(await completer("/route setup g"), [["google"], "g"]);
+    assert.deepEqual(await completer("/profile h"), [["hybrid"], "h"]);
+    assert.deepEqual(await completer("/p g"), [["google"], "g"]);
+    assert.deepEqual(await completer("/profile setup g"), [["google"], "g"]);
 
     // /model <model-id>
     assert.deepEqual(await completer("/model google/gemini-2.5-p"), [

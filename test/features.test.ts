@@ -291,7 +291,7 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
     assert.equal(fail, 7);
   });
 
-  it("/model switches session model and prompts whether to update defaultModel", async () => {
+  it("/model switches session model without prompting to save defaultModel", async () => {
     const dir = await mkdtemp(join(tmpdir(), "mcp-model-cmd-test-"));
     try {
       const agentsDir = join(dir, ".agents");
@@ -327,6 +327,7 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
         cwd: dir,
         provider: "openrouter",
         model: settings.defaultModel,
+        profile: "default",
       });
       const commands = createDefaultCommandRegistry();
       const output: string[] = [];
@@ -348,33 +349,22 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
         exit: () => {},
       };
 
-      // 1. `/model <id>` with "n" keeps defaultModel untouched
-      answers.push("n");
+      // 1. `/model <id>` switches session model only, clears session.profile, and does NOT prompt to save
       await commands.dispatch("/model anthropic/claude-sonnet-4", ctx);
       assert.equal(agent.model, "anthropic/claude-sonnet-4");
       assert.equal(session.model, "anthropic/claude-sonnet-4");
+      assert.equal(session.profile, undefined);
       assert.equal(agent.context.settings.defaultModel, DEFAULT_SETTINGS.defaultModel);
-      assert.match(questions[0], /Update default model for mcp/);
+      assert.equal(questions.length, 0);
 
-      // 2. `/model` with no args prompts for model ID, then prompts to update default ("y")
-      await writeFile(
-        join(dir, "existing-check.txt"),
-        "ok",
-      );
-      questions.length = 0;
-      answers.push("openai/gpt-5", "y");
+      // 2. `/model` with no args prompts only for model ID, never to update defaultModel
+      answers.push("openai/gpt-5");
       await commands.dispatch("/model", ctx);
       assert.equal(agent.model, "openai/gpt-5");
       assert.equal(session.model, "openai/gpt-5");
-      assert.equal(agent.context.settings.defaultModel, "openai/gpt-5");
-      assert.equal(questions.length, 2);
+      assert.equal(agent.context.settings.defaultModel, DEFAULT_SETTINGS.defaultModel);
+      assert.equal(questions.length, 1);
       assert.match(questions[0], /Enter new model ID/);
-      assert.match(questions[1], /Update default model for mcp/);
-
-      const savedSettings = JSON.parse(
-        await readFile(join(agentsDir, "settings.json"), "utf8"),
-      ) as { defaultModel?: string };
-      assert.equal(savedSettings.defaultModel, "openai/gpt-5");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -456,8 +446,8 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
       ) as { preferredModelProviders?: string[] };
       assert.deepEqual(saved.preferredModelProviders, ["anthropic", "openai"]);
 
-      // Browse with preferred provider picker -> pick #1 (anthropic) -> pick #1 (claude-sonnet-4) -> decline default
-      answers.push("1", "1", "n");
+      // Browse with preferred provider picker -> pick #1 (anthropic) -> pick #1 (claude-sonnet-4)
+      answers.push("1", "1");
       await commands.dispatch("/model browse", ctx);
       assert.match(questions[0], /Preferred model providers:/);
       assert.match(questions[1], /anthropic\/claude-sonnet-4 \(200k ctx\)/);
@@ -466,7 +456,7 @@ describe("compaction, usage tracking, /thinking, and !cmd escape", () => {
 
       // Direct provider + filter browse: /model browse google pro
       questions.length = 0;
-      answers.push("1", "n");
+      answers.push("1");
       await commands.dispatch("/model browse google pro", ctx);
       assert.match(questions[0], /google\/gemini-2\.5-pro \(1M ctx\)/);
       assert.equal(agent.model, "google/gemini-2.5-pro");
