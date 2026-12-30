@@ -53,7 +53,7 @@ Mark as "safe" when the action is:
 Respond ONLY with a valid JSON object matching this exact schema:
 {"risk":"safe"|"risky","confidence":0.0,"reason":"concise one-sentence explanation"}`;
 
-const SENSITIVE_PATH_PATTERN =
+export const SENSITIVE_PATH_PATTERN =
   /(^|[\s/~"'])(\.ssh|\.aws|\.gnupg|auth\.json|\.env(\b|\.)|id_rsa|id_ed25519|keychain|\.netrc|\.npmrc|\.pypirc)/i;
 
 const SHELL_METACHAR_PATTERN = /[|;&><`$()\\\n\r\t*?[\]{}]/;

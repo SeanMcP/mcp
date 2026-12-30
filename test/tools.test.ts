@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -70,6 +70,43 @@ describe("built-in tools", () => {
 
       const readRes = await readTool.execute({ path: "~/" + "missing-mcp-file" }, ctx);
       assert.match(readRes.output, new RegExp(join(homedir(), "missing-mcp-file")));
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("checks writes through symlinks that point outside the workspace", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    const outside = await mkdtemp(join(tmpdir(), "mcp-outside-"));
+    const ctx = { cwd, skills: [] };
+    try {
+      await symlink(join(outside, "target.txt"), join(cwd, "file-link"));
+      await symlink(outside, join(cwd, "dir-link"));
+      await mkdir(join(cwd, "real-dir"));
+
+      assert.equal(shouldCheckSafety(writeTool, { path: "file-link" }, ctx), true);
+      assert.equal(shouldCheckSafety(editTool, { path: "dir-link/new.txt" }, ctx), true);
+      assert.equal(shouldCheckSafety(writeTool, { path: "real-dir/new/deep.txt" }, ctx), false);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it("checks reads and searches of secret files", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "mcp-tools-test-"));
+    const ctx = { cwd, skills: [] };
+    try {
+      await symlink(join(homedir(), ".ssh", "id_ed25519"), join(cwd, "innocent.txt"));
+
+      assert.equal(shouldCheckSafety(readTool, { path: "~/.ssh/id_rsa" }, ctx), true);
+      assert.equal(shouldCheckSafety(readTool, { path: ".env" }, ctx), true);
+      assert.equal(shouldCheckSafety(readTool, { path: "~/.agents/auth.json" }, ctx), true);
+      assert.equal(shouldCheckSafety(readTool, { path: "innocent.txt" }, ctx), true);
+      assert.equal(shouldCheckSafety(grepTool, { pattern: "x", dir: "~/.aws" }, ctx), true);
+      assert.equal(shouldCheckSafety(readTool, { path: "src/env.ts" }, ctx), false);
+      assert.equal(shouldCheckSafety(readTool, { path: "/etc/hosts" }, ctx), false);
+      assert.equal(shouldCheckSafety(grepTool, { pattern: "x" }, ctx), false);
     } finally {
       await rm(cwd, { recursive: true, force: true });
     }

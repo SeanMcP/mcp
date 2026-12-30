@@ -1,8 +1,10 @@
 import { spawn } from "node:child_process";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { getParentDirChoices, slugifyMemoryName } from "../core/memory.ts";
+import { SENSITIVE_PATH_PATTERN } from "../core/safety.ts";
 import { computeUnifiedDiff } from "../ui/diff.ts";
 import { formatPath } from "../ui/path.ts";
 import type { Tool, ToolContext, ToolResult } from "./types.ts";
@@ -25,9 +27,46 @@ function resolveWorkspacePath(cwd: string, inputPath: string): string {
   return isAbsolute(inputPath) ? inputPath : resolve(cwd, inputPath);
 }
 
+/**
+ * Resolve symlinks the way the OS will when the path is opened. The path may
+ * not exist yet, so resolve its nearest existing ancestor and keep the rest.
+ * Dangling symlinks are followed to their target.
+ */
+function realTargetPath(path: string): string {
+  let current = path;
+  let rest = "";
+  for (let hops = 0; hops < 40; hops++) {
+    try {
+      return join(realpathSync(current), rest);
+    } catch {
+      try {
+        if (lstatSync(current).isSymbolicLink()) {
+          current = resolve(dirname(current), readlinkSync(current));
+          continue;
+        }
+      } catch {
+        // Does not exist: try the parent
+      }
+      if (dirname(current) === current) break;
+      rest = join(basename(current), rest);
+      current = dirname(current);
+    }
+  }
+  return join(current, rest);
+}
+
 function isOutsideWorkspace(cwd: string, targetPath: string): boolean {
-  const rel = relative(cwd, resolveWorkspacePath(cwd, targetPath));
+  const target = realTargetPath(resolveWorkspacePath(cwd, targetPath));
+  const rel = relative(realTargetPath(cwd), target);
   return rel.startsWith("..") || isAbsolute(rel);
+}
+
+function isSensitivePath(cwd: string, targetPath: string): boolean {
+  const resolved = resolveWorkspacePath(cwd, targetPath);
+  return (
+    SENSITIVE_PATH_PATTERN.test(resolved) ||
+    SENSITIVE_PATH_PATTERN.test(realTargetPath(resolved))
+  );
 }
 
 function truncateOutput(text: string, limit = MAX_OUTPUT_CHARS): string {
@@ -104,7 +143,7 @@ export const readTool: Tool = {
     },
     required: ["path"],
   },
-  requiresSafetyCheck: false,
+  requiresSafetyCheck: (args, ctx) => isSensitivePath(ctx.cwd, String(args.path ?? "")),
   summarizeArgs: (args) => String(args.path ?? ""),
   async execute(args, ctx): Promise<ToolResult> {
     const filePath = resolveWorkspacePath(ctx.cwd, String(args.path ?? ""));
@@ -393,7 +432,8 @@ export const grepTool: Tool = {
     },
     required: ["pattern"],
   },
-  requiresSafetyCheck: false,
+  requiresSafetyCheck: (args, ctx) =>
+    args.dir !== undefined && isSensitivePath(ctx.cwd, String(args.dir)),
   summarizeArgs: (args) => String(args.pattern ?? ""),
   async execute(args, ctx): Promise<ToolResult> {
     const rawPattern = String(args.pattern ?? "");
