@@ -273,7 +273,7 @@ describe("subagent tool", () => {
     }
   });
 
-  it("shortens home directory paths to ~/ in subagent progress output", () => {
+  it("shortens home directory paths to ~/ in verbose subagent progress output", () => {
     const input = new PassThrough() as PassThrough & PromptInput;
     const chunks: string[] = [];
     const output = new PassThrough() as PassThrough & PromptOutput;
@@ -288,6 +288,7 @@ describe("subagent tool", () => {
     const { hooks } = createTurnHooks(async () => "deny", undefined, {
       renderMarkdown: false,
       showSpinner: false,
+      verbose: true,
       output: prompt,
     });
 

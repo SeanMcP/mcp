@@ -302,6 +302,19 @@ export function runShellEscape(command: string, cwd: string): Promise<number> {
   });
 }
 
+const COMPACT_TOOLS = new Set(["read", "grep", "glob", "load_skill"]);
+
+function formatCompactTools(tools: string[]): string {
+  const counts = new Map<string, number>();
+  for (const name of tools) {
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const breakdown = [...counts]
+    .map(([name, count]) => `${name} ${count}`)
+    .join(" · ");
+  return `✓ ${tools.length} call${tools.length === 1 ? "" : "s"} · ${breakdown}`;
+}
+
 export function createTurnHooks(
   askApproval: (prompt: string) => Promise<ApprovalDecision>,
   askMemoryScope?: (proposal: MemoryProposal) => Promise<MemoryScopeDecision>,
@@ -309,11 +322,13 @@ export function createTurnHooks(
     renderMarkdown?: boolean;
     showSpinner?: boolean;
     thinkingDisplay?: ThinkingDisplayMode;
+    verbose?: boolean;
     output?: InteractivePrompt;
     columns?: number;
   } = {},
 ): { hooks: AgentHooks; finishStreamLine: () => void; resetStream: () => void } {
   const isTTY = options.showSpinner ?? Boolean(process.stdout.isTTY);
+  const verbose = options.verbose ?? false;
   const columns = options.columns ?? process.stdout.columns ?? 80;
   const coordinated = options.output;
   const write = (text: string) => {
@@ -352,12 +367,24 @@ export function createTurnHooks(
   });
 
   let lastUsage: Usage | undefined;
-  let activeTool: { name: string; summary: string; warned: boolean } | null =
-    null;
+  let activeTool: {
+    name: string;
+    summary: string;
+    warned: boolean;
+    started: boolean;
+  } | null = null;
+  let compactTools: string[] = [];
 
-  const ensureNewline = () => {
+  const flushCompactTools = () => {
+    if (compactTools.length === 0) return;
+    writeLine(paint(ANSI.green, formatCompactTools(compactTools)));
+    compactTools = [];
+  };
+
+  const ensureNewline = (flushTools = true) => {
     spinner.stop();
     thinking.finish();
+    if (flushTools) flushCompactTools();
     renderer.flush();
     if (renderer.hasOutput && !renderer.endedWithNewline) {
       write("\n");
@@ -369,6 +396,7 @@ export function createTurnHooks(
   const hooks: AgentHooks = {
     onModelRouted(decision) {
       if (decision.changed) {
+        ensureNewline();
         const verb = decision.previousTier ? "escalated" : "route";
         const reasonPart = decision.reason ? ` — ${decision.reason}` : "";
         writeLine(
@@ -380,6 +408,7 @@ export function createTurnHooks(
       }
     },
     onThinkingStart() {
+      ensureNewline();
       spinner.start("Thinking...");
     },
     onReasoningDelta(delta) {
@@ -389,15 +418,22 @@ export function createTurnHooks(
     onTextDelta(delta) {
       spinner.stop();
       thinking.finish();
+      flushCompactTools();
       renderer.push(delta);
     },
     onToolStart({ name, summary }) {
-      ensureNewline();
+      ensureNewline(!COMPACT_TOOLS.has(name));
       const displaySummary = shortenHomeInText(summary);
-      activeTool = { name, summary: displaySummary, warned: false };
+      const showStart = verbose || name === "bash" || name === "subagent";
+      activeTool = {
+        name,
+        summary: displaySummary,
+        warned: false,
+        started: !isTTY && showStart,
+      };
       if (isTTY) {
         spinner.start(displaySummary ? `${name} ${displaySummary}` : `Running ${name}...`);
-      } else {
+      } else if (showStart) {
         writeLine(
           `${paint(ANSI.cyan, "▶")} ${paint(ANSI.bold, name)} ${paint(ANSI.dim, displaySummary)}`,
         );
@@ -408,6 +444,7 @@ export function createTurnHooks(
         // Stay quiet when safety approves without issue.
         return;
       }
+      ensureNewline();
       spinner.stop();
       const pct = Math.round(assessment.confidence * 100);
       if (activeTool && !activeTool.warned && isTTY) {
@@ -425,6 +462,7 @@ export function createTurnHooks(
       spinner.start("Running tool...");
     },
     async onApprovalRequest({ name, summary, diff }) {
+      ensureNewline();
       spinner.stop();
       const displaySummary = shortenHomeInText(summary);
       if (diff) {
@@ -447,24 +485,54 @@ export function createTurnHooks(
         }
       : {}),
     onSubagentProgress({ role, message }) {
-      spinner.stop();
       const displayMessage = shortenHomeInText(message).trim();
-      writeLine(paint(ANSI.dim, `  ↳ [${role}] ${displayMessage}`));
-      spinner.start(`Running ${role}...`);
+      if (verbose) {
+        spinner.stop();
+        writeLine(paint(ANSI.dim, `  ↳ [${role}] ${displayMessage}`));
+      }
+      spinner.start(`Running ${role}${displayMessage ? ` · ${displayMessage}` : "..."}`);
     },
-    onToolEnd({ name, result }) {
+    onToolEnd({ name, summary: toolSummary, result }) {
       spinner.stop();
+      const summary = shortenHomeInText(toolSummary);
+      const compact =
+        !verbose &&
+        !result.isError &&
+        !result.diff &&
+        COMPACT_TOOLS.has(name);
+
+      if (compact) {
+        compactTools.push(name);
+        activeTool = null;
+        return;
+      }
+
+      ensureNewline();
       const icon = result.isError
         ? paint(ANSI.red, "✗")
         : paint(ANSI.green, "✓");
-      const summary = activeTool?.name === name ? activeTool.summary : "";
-      const preview = formatToolPreview(result.output, name);
-      if (isTTY && (!activeTool || !activeTool.warned)) {
-        const summaryPart = summary ? ` ${paint(ANSI.dim, summary)}` : "";
+      const summaryPart = summary ? ` ${paint(ANSI.dim, summary)}` : "";
+
+      if (name === "subagent" && !result.isError) {
+        const [stats, ...responseLines] = result.output.split("\n");
+        const displayStats = stats?.replace(/^\[|\]$/g, "") || "completed";
+        writeLine(
+          `${icon} ${paint(ANSI.bold, name)}${summaryPart} ${paint(ANSI.dim, `— ${displayStats}`)}`,
+        );
+        if (responseLines.length > 0) {
+          writeLine(responseLines.join("\n").trim());
+        }
+      } else if (isTTY && (!activeTool || !activeTool.warned)) {
+        const preview = formatToolPreview(result.output, name);
         const previewPart = preview ? ` ${paint(ANSI.dim, `— ${preview}`)}` : "";
         writeLine(`${icon} ${paint(ANSI.bold, name)}${summaryPart}${previewPart}`);
-      } else {
+      } else if (activeTool?.started || verbose) {
+        const preview = formatToolPreview(result.output, name);
         writeLine(`  ${icon} ${paint(ANSI.dim, preview)}`);
+      } else {
+        const preview = formatToolPreview(result.output, name);
+        const previewPart = preview ? ` ${paint(ANSI.dim, `— ${preview}`)}` : "";
+        writeLine(`${icon} ${paint(ANSI.bold, name)}${summaryPart}${previewPart}`);
       }
       activeTool = null;
       if (result.diff) {
@@ -487,7 +555,7 @@ export function createTurnHooks(
       if (renderer.hasOutput || lastUsage) write("\n");
     },
     resetStream() {
-      spinner.stop();
+      ensureNewline();
       thinking.reset();
       activeTool = null;
       renderer.reset();
@@ -522,7 +590,7 @@ export async function runOneShot(
   prompt: string,
   sessionStore: SessionStore,
   session: SessionData,
-  options: { raw?: boolean; quick?: boolean } = {},
+  options: { raw?: boolean; verbose?: boolean; quick?: boolean } = {},
 ): Promise<void> {
   const rl = process.stdin.isTTY
     ? createInterface({ input: process.stdin, output: process.stdout })
@@ -543,6 +611,7 @@ export async function runOneShot(
       : undefined,
     {
       renderMarkdown: !options.raw && useColor,
+      verbose: options.verbose,
       thinkingDisplay: agent.context.settings.thinkingDisplay,
     },
   );
@@ -574,6 +643,7 @@ export interface InteractiveOptions {
   resumed: boolean;
   mcpServerCount: number;
   raw?: boolean;
+  verbose?: boolean;
   getMcpStatuses?: () => McpServerStatus[];
   reloadMcp?: () => Promise<McpServerStatus[]>;
   input?: PromptInput;
@@ -745,6 +815,7 @@ export async function runInteractive(
       askMemoryScope,
       {
         renderMarkdown: !options.raw && useColor,
+        verbose: options.verbose,
         showSpinner: Boolean(outputStream.isTTY),
         thinkingDisplay: agent.context.settings.thinkingDisplay,
         output: persistentPrompt,

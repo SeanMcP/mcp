@@ -270,6 +270,11 @@ test("Agent.resolveQuickModel falls back to default tier or manual session model
   }
 });
 
+test("parseArgs parses --verbose", () => {
+  assert.equal(parseArgs(["--verbose", "hello"]).verbose, true);
+  assert.equal(parseArgs(["hello"]).verbose, false);
+});
+
 test("parseArgs parses -q and --quick flags", () => {
   const short = parseArgs(["-q", "what", "is", "tar?"]);
   assert.equal(short.quick, true);

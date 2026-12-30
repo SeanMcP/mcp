@@ -34,6 +34,7 @@ export interface CliArgs {
   newSession: boolean;
   noSafety: boolean;
   raw: boolean;
+  verbose: boolean;
   help: boolean;
   version: boolean;
 }
@@ -52,6 +53,7 @@ export function parseArgs(argv: string[]): CliArgs {
     newSession: false,
     noSafety: false,
     raw: false,
+    verbose: false,
     help: false,
     version: false,
   };
@@ -71,6 +73,8 @@ export function parseArgs(argv: string[]): CliArgs {
       result.newSession = true;
     } else if (arg === "--raw") {
       result.raw = true;
+    } else if (arg === "--verbose") {
+      result.verbose = true;
     } else if ((arg === "-r" || arg === "--resume") && argv[i + 1]) {
       result.resume = argv[++i];
     } else if ((arg === "-m" || arg === "--model") && argv[i + 1]) {
@@ -117,6 +121,7 @@ Options:
   --safety-model <id>         Override safety decision model
   --no-safety, --yolo         Disable safety decision model checks
   --raw                       Disable Markdown rendering and print raw response text
+  --verbose                   Show every tool call and subagent progress update
   -v, --version               Print version
   -h, --help                  Show this help
 
@@ -337,6 +342,7 @@ async function main(): Promise<void> {
     if (oneShotPrompt) {
       await runOneShot(agent, oneShotPrompt, sessionStore, session, {
         raw: args.raw,
+        verbose: args.verbose,
         quick: args.quick,
       });
     } else {
@@ -348,6 +354,7 @@ async function main(): Promise<void> {
         resumed,
         mcpServerCount: mcpClients.length,
         raw: args.raw,
+        verbose: args.verbose,
         getMcpStatuses: () => mcpStatuses,
         reloadMcp,
       });
@@ -378,6 +385,7 @@ export function buildReloadArgs(args: CliArgs, sessionId: string): string[] {
   if (args.safetyModel) next.push("--safety-model", args.safetyModel);
   if (args.noSafety) next.push("--no-safety");
   if (args.raw) next.push("--raw");
+  if (args.verbose) next.push("--verbose");
   next.push("--resume", sessionId);
   return next;
 }
