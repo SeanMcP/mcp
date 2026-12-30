@@ -88,7 +88,7 @@ Profiles are stored in `~/.mcp/profiles.json` (override the base directory with 
 }
 ```
 
-For multi-model profiles, `routerModel` classifies requests into a configured tier. The session ratchets upward: after moving to a stronger tier, later requests do not automatically move back down. Classification is skipped for single-model profiles and after the session reaches its highest configured tier. Router failures suggest the `default` tier, subject to that ratchet.
+For multi-model profiles, `routerModel` classifies requests into a configured tier. The session ratchets upward: after moving to a stronger tier, later requests do not automatically move back down. A tier's optional `thinking` setting applies to normal and quick turns; tiers without one use the session reasoning effort. Classification is skipped for single-model profiles and after the session reaches its highest configured tier. Router failures suggest the `default` tier, subject to that ratchet.
 
 Use `--profile <id>` at startup or `/profile <id>` to switch, `/profile setup <id>` for interactive setup, and `/profile edit` to edit and hot-reload the file. `--model` or `/model <id>` creates a session-only override and detaches from the profile. `/quick` uses the profile's `fast` model when configured, otherwise its `default` model.
 

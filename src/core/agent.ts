@@ -164,6 +164,12 @@ export class Agent {
     return { ...this.usage };
   }
 
+  getEffectiveReasoningEffort(): ReasoningEffort | undefined {
+    const profile = this.profiles?.getActiveProfile();
+    const tier = this.profiles?.getCurrentTier();
+    return (tier ? profile?.[tier]?.thinking : undefined) ?? this.reasoningEffort;
+  }
+
   addUsage(usage: Partial<SessionUsage>): void {
     this.usage.promptTokens += usage.promptTokens ?? 0;
     this.usage.completionTokens += usage.completionTokens ?? 0;
@@ -369,6 +375,7 @@ export class Agent {
     signal?: AbortSignal,
     images?: ImageAttachment[],
   ): Promise<string> {
+    let reasoningEffort = this.reasoningEffort;
     if (this.profiles?.activeProfileName) {
       const decision = await this.profiles.route(userInput, {
         signal,
@@ -377,6 +384,7 @@ export class Agent {
       if (decision) {
         if (decision.usage) this.recordUsage(decision.usage);
         this.model = decision.model;
+        reasoningEffort = decision.thinking ?? this.reasoningEffort;
         hooks.onModelRouted?.(decision);
       }
     }
@@ -417,7 +425,7 @@ export class Agent {
             model: this.model,
             messages: this.messages,
             tools: toolSpecs,
-            reasoningEffort: this.reasoningEffort,
+            reasoningEffort,
             signal,
           },
           streamCallbacks,

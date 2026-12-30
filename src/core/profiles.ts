@@ -45,6 +45,7 @@ export interface ProfilesConfig {
 export interface RouteDecision {
   tier: ProfileTier;
   model: string;
+  thinking?: ReasoningEffort;
   previousTier: ProfileTier | null;
   changed: boolean;
   skipped?: boolean;
@@ -461,21 +462,25 @@ export class ProfileManager {
     if (!profile) return null;
 
     const configuredTiers = getConfiguredTiers(profile);
-    const distinctModels = new Set(
-      configuredTiers.map((t) => profile[t]!.model),
+    const distinctSpecs = new Set(
+      configuredTiers.map((tier) => {
+        const spec = profile[tier]!;
+        return `${spec.model}\0${spec.thinking ?? ""}`;
+      }),
     );
 
     // Defensive: ignore previousTier if it was removed (e.g. via /profile edit)
     const previousTier =
       this.currentTier && profile[this.currentTier] ? this.currentTier : null;
 
-    // Single-model profile (or duplicate models across all tiers): no classifier needed
-    if (distinctModels.size <= 1) {
+    // Identical model and thinking specs need no classifier.
+    if (distinctSpecs.size <= 1) {
       const model = profile.default.model;
       this.currentTier = "default";
       return {
         tier: "default",
         model,
+        thinking: profile.default.thinking,
         previousTier,
         changed: false,
         skipped: true,
@@ -487,6 +492,7 @@ export class ProfileManager {
       return {
         tier: highestTier,
         model: profile[highestTier]!.model,
+        thinking: profile[highestTier]!.thinking,
         previousTier,
         changed: false,
         skipped: true,
@@ -539,6 +545,7 @@ export class ProfileManager {
     return {
       tier: nextTier,
       model: profile[nextTier]!.model,
+      thinking: profile[nextTier]!.thinking,
       previousTier,
       changed: nextTier !== previousTier,
       reason,

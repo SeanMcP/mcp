@@ -74,7 +74,7 @@ export function printBanner(
   const { context } = agent;
   const header = paint(ANSI.bold + ANSI.cyan, "mcp");
   const modelInfo = `${agent.provider.name}/${agent.model}`;
-  const thinkingInfo = `thinking: ${agent.reasoningEffort ?? "default"}`;
+  const thinkingInfo = `thinking: ${agent.getEffectiveReasoningEffort() ?? "default"}`;
   const safetyInfo = agent.safety.enabled
     ? `safety: ${agent.safety.model} (>=${agent.safety.confidenceThreshold})`
     : "safety: off";
@@ -695,7 +695,7 @@ export async function runInteractive(
     const profilePart = profile ? `${profile} · ` : "";
     const slash = agent.model.indexOf("/");
     const model = slash === -1 ? agent.model : agent.model.slice(slash + 1);
-    return `${location} · ${profilePart}${model} (${agent.reasoningEffort ?? "default"})`;
+    return `${location} · ${profilePart}${model} (${agent.getEffectiveReasoningEffort() ?? "default"})`;
   };
 
   let running = true;

@@ -245,23 +245,31 @@ export const thinkingCommand: SlashCommand = {
     let trimmed = args.trim().toLowerCase();
     if (!trimmed) {
       const current =
-        ctx.agent.reasoningEffort ?? "default (provider/model default)";
+        ctx.agent.getEffectiveReasoningEffort() ?? "default (provider/model default)";
+      const tier = ctx.agent.profiles?.getCurrentTier();
+      const fallback = ctx.agent.reasoningEffort ?? "provider/model default";
+      const profileThinking = tier
+        ? ctx.agent.profiles?.getActiveProfile()?.[tier]?.thinking
+        : undefined;
+      const source = tier
+        ? ` (profile ${tier}${profileThinking ? "" : " fallback"}; session fallback: ${fallback})`
+        : ` (session fallback: ${fallback})`;
       const display = ctx.agent.context.settings.thinkingDisplay;
       if (!ctx.ask) {
         ctx.write(
-          `Reasoning effort: ${current} (saved default: ${ctx.agent.context.settings.defaultThinking}) · display: ${display}`,
+          `Reasoning effort: ${current}${source} · display: ${display}`,
         );
         return;
       }
       const entered = (
         await ctx.ask(
-          `Reasoning effort: ${current} · display: ${display}\nEnter new level or display [off|low|medium|high|xhigh|default|compact|tail] (leave blank to keep current): `,
+          `Reasoning effort: ${current}${source} · display: ${display}\nEnter new level or display [off|low|medium|high|xhigh|default|compact|tail] (leave blank to keep current): `,
         )
       )
         .trim()
         .toLowerCase();
       if (!entered) {
-        ctx.write(`Keeping reasoning effort: ${current} · display: ${display}`);
+        ctx.write(`Keeping reasoning effort: ${current}${source} · display: ${display}`);
         return;
       }
       trimmed = entered;

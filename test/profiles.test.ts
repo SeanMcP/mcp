@@ -116,6 +116,42 @@ test("ProfileManager skips classifier for default-only and duplicate-model profi
   assert.equal(requests.length, 0);
 });
 
+test("ProfileManager routes same-model tiers with different thinking settings", async () => {
+  const { provider, requests } = createFakeProvider([
+    '{"tier":"fast"}',
+    '{"tier":"best"}',
+  ]);
+  const manager = new ProfileManager({
+    providerClient: provider,
+    routerModel: "google/flash-lite",
+    config: {
+      defaultProfile: "thinking-only",
+      profiles: {
+        "thinking-only": {
+          fast: { model: "google/neon", thinking: "low" },
+          default: { model: "google/neon" },
+          best: { model: "google/neon", thinking: "high" },
+        },
+      },
+    },
+  });
+
+  const fast = await manager.route("simple question");
+  assert.equal(fast?.tier, "fast");
+  assert.equal(fast?.thinking, "low");
+
+  const best = await manager.route("hard problem");
+  assert.equal(best?.tier, "best");
+  assert.equal(best?.thinking, "high");
+  assert.equal(requests.length, 2);
+
+  const ratcheted = await manager.route("follow-up");
+  assert.equal(ratcheted?.tier, "best");
+  assert.equal(ratcheted?.thinking, "high");
+  assert.equal(ratcheted?.skipped, true);
+  assert.equal(requests.length, 2);
+});
+
 test("ProfileManager handles 2-tier profiles with dynamic prompt and ratchet ceiling", async () => {
   const { provider, requests } = createFakeProvider([
     '{"tier":"fast","reason":"simple"}',
@@ -212,6 +248,87 @@ test("ProfileManager ratchets upward on 3-tier profile, skips at best, and handl
   const d6 = await manager.route("after reload");
   assert.equal(d6?.model, "google/neon");
   assert.equal(d6?.skipped, true);
+});
+
+test("runTurn applies the routed tier's thinking with the session setting as fallback", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-profile-thinking-test-"));
+  try {
+    const requests: CompletionRequest[] = [];
+    const tiers = ["fast", "default", "best"];
+    const provider: Provider = {
+      name: "fake",
+      async complete(req: CompletionRequest): Promise<CompletionResponse> {
+        requests.push(req);
+        if (req.model === "google/flash-lite") {
+          return { content: `{"tier":"${tiers.shift()}"}`, toolCalls: [] };
+        }
+        return { content: "done", toolCalls: [] };
+      },
+    };
+    const profiles = new ProfileManager({
+      providerClient: provider,
+      routerModel: "google/flash-lite",
+      config: SAMPLE_CONFIG,
+      activeProfile: "hybrid",
+    });
+    const agent = new Agent({
+      provider,
+      model: "mistralai/mistral-large-4-0",
+      context: {
+        agentsDir: dir,
+        cwd: dir,
+        settings: { ...DEFAULT_SETTINGS },
+        instructions: [],
+        skills: [],
+        mcpServers: {},
+        customToolPaths: [],
+      },
+      tools: new ToolRegistry(),
+      safety: new SafetyEvaluator({
+        provider,
+        model: "s",
+        confidenceThreshold: 0.8,
+        enabled: false,
+      }),
+      profiles,
+      reasoningEffort: "medium",
+    });
+
+    await agent.runTurn("simple question");
+    await agent.runTurn("standard task");
+    await agent.runTurn("hard problem");
+    await agent.runTurn("another hard problem");
+
+    const completionRequests = requests.filter(
+      (request) => request.model !== "google/flash-lite",
+    );
+    assert.deepEqual(
+      completionRequests.map((request) => request.reasoningEffort),
+      ["low", "medium", "high", "high"],
+    );
+    assert.equal(agent.reasoningEffort, "medium");
+    assert.equal(agent.getEffectiveReasoningEffort(), "high");
+
+    const sessionStore = new SessionStore({ mcpDir: dir });
+    const session = sessionStore.create({
+      cwd: dir,
+      provider: "fake",
+      model: agent.model,
+      profile: "hybrid",
+    });
+    const output: string[] = [];
+    await createDefaultCommandRegistry([]).dispatch("/thinking", {
+      agent,
+      sessionStore,
+      getSession: () => session,
+      setSession: () => {},
+      write: (line) => output.push(line),
+      exit: () => {},
+    });
+    assert.match(output[0], /Reasoning effort: high \(profile best; session fallback: medium\)/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("loadProfilesConfig seeds default profile, round-trips thinking, and parseProfilesConfig validates strictly", async () => {
