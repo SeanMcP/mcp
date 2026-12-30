@@ -8,7 +8,7 @@ import {
   type SessionData,
   type SessionStore,
 } from "../core/session.ts";
-import type { Usage } from "../providers/types.ts";
+import type { ImageAttachment, Usage } from "../providers/types.ts";
 import type {
   MemoryProposal,
   MemoryScopeDecision,
@@ -735,6 +735,62 @@ export async function runInteractive(
     persistentPrompt.refresh();
   };
 
+  /**
+   * Runs one model turn with live output. `run` does the model call; normal
+   * and quick turns differ only there and in how they save the session.
+   */
+  const runTurnWithHooks = async (
+    run: (hooks: AgentHooks, signal: AbortSignal) => Promise<void>,
+  ) => {
+    activeAbort = new AbortController();
+    persistentPrompt.setTurnActive(true);
+
+    const { hooks, finishStreamLine, resetStream } = createTurnHooks(
+      async (question) => parseApproval(await askInteractiveLine(question)),
+      askMemoryScope,
+      {
+        renderMarkdown: !options.raw && useColor,
+        showSpinner: Boolean(outputStream.isTTY),
+        thinkingDisplay: agent.context.settings.thinkingDisplay,
+        output: persistentPrompt,
+        columns: outputStream.columns,
+      },
+    );
+
+    try {
+      await run(hooks, activeAbort.signal);
+      finishStreamLine();
+    } catch (err) {
+      resetStream();
+      const error = err as Error;
+      if (error.name !== "AbortError") {
+        persistentPrompt.writeAbove(`${paint(ANSI.red, "Error:")} ${error.message}\n`);
+      }
+    } finally {
+      activeAbort = null;
+      persistentPrompt.setTurnActive(false);
+    }
+  };
+
+  const runAgentTurn = async (prompt: string, images: ImageAttachment[]) => {
+    await runTurnWithHooks(async (hooks, signal) => {
+      await agent.runTurn(prompt, hooks, signal, images.length > 0 ? images : undefined);
+    });
+    await persistSession(sessionStore, activeSession, agent).catch(() => {});
+  };
+
+  // Quick turns stay out of the session history, so they save separately
+  const runQuickTurn = (prompt: string, images: ImageAttachment[]) =>
+    runTurnWithHooks(async (hooks, signal) => {
+      const result = await agent.runQuick(
+        prompt,
+        hooks,
+        signal,
+        images.length > 0 ? images : undefined,
+      );
+      await saveQuickSession(sessionStore, agent, result);
+    });
+
   persistentPrompt.start();
 
   try {
@@ -742,15 +798,7 @@ export async function runInteractive(
       await updateBaseFooter();
       const promptResult = await persistentPrompt.read();
 
-      if (promptResult.eof) {
-        break;
-      }
-      if (promptResult.cancelled) {
-        if (promptResult.hadContent) {
-          continue;
-        }
-        break;
-      }
+      if (promptResult.eof || promptResult.cancelled) break;
 
       const trimmed = promptResult.text.trim();
       const images = promptResult.images;
@@ -793,90 +841,6 @@ export async function runInteractive(
         continue;
       }
 
-      const executeAgentTurn = async (
-        turnPrompt: string,
-        turnImages = images,
-      ) => {
-        activeAbort = new AbortController();
-        persistentPrompt.setTurnActive(true);
-
-        const { hooks, finishStreamLine, resetStream } = createTurnHooks(
-          async (question) => parseApproval(await askInteractiveLine(question)),
-          askMemoryScope,
-          {
-            renderMarkdown: !options.raw && useColor,
-            showSpinner: Boolean(outputStream.isTTY),
-            thinkingDisplay: agent.context.settings.thinkingDisplay,
-            output: persistentPrompt,
-            columns: outputStream.columns,
-          },
-        );
-
-        try {
-          await agent.runTurn(
-            turnPrompt,
-            hooks,
-            activeAbort.signal,
-            turnImages.length > 0 ? turnImages : undefined,
-          );
-          finishStreamLine();
-        } catch (err) {
-          resetStream();
-          const error = err as Error;
-          if (error.name !== "AbortError") {
-            persistentPrompt.writeAbove(
-              `${paint(ANSI.red, "Error:")} ${error.message}\n`,
-            );
-          }
-        } finally {
-          activeAbort = null;
-          persistentPrompt.setTurnActive(false);
-          await persistSession(sessionStore, activeSession, agent).catch(() => {});
-        }
-      };
-
-      const executeQuickTurn = async (
-        turnPrompt: string,
-        turnImages = images,
-      ) => {
-        activeAbort = new AbortController();
-        persistentPrompt.setTurnActive(true);
-
-        const { hooks, finishStreamLine, resetStream } = createTurnHooks(
-          async (question) => parseApproval(await askInteractiveLine(question)),
-          askMemoryScope,
-          {
-            renderMarkdown: !options.raw && useColor,
-            showSpinner: Boolean(outputStream.isTTY),
-            thinkingDisplay: agent.context.settings.thinkingDisplay,
-            output: persistentPrompt,
-            columns: outputStream.columns,
-          },
-        );
-
-        try {
-          const result = await agent.runQuick(
-            turnPrompt,
-            hooks,
-            activeAbort.signal,
-            turnImages.length > 0 ? turnImages : undefined,
-          );
-          finishStreamLine();
-          await saveQuickSession(sessionStore, agent, result);
-        } catch (err) {
-          resetStream();
-          const error = err as Error;
-          if (error.name !== "AbortError") {
-            persistentPrompt.writeAbove(
-              `${paint(ANSI.red, "Error:")} ${error.message}\n`,
-            );
-          }
-        } finally {
-          activeAbort = null;
-          persistentPrompt.setTurnActive(false);
-        }
-      };
-
       if (trimmed.startsWith("/")) {
         await commands.dispatch(trimmed, {
           agent,
@@ -903,8 +867,8 @@ export async function runInteractive(
               persistentPrompt.resume();
             }
           },
-          runPrompt: (prompt) => executeAgentTurn(prompt, images),
-          runQuick: (prompt) => executeQuickTurn(prompt, images),
+          runPrompt: (prompt) => runAgentTurn(prompt, images),
+          runQuick: (prompt) => runQuickTurn(prompt, images),
           exit: () => {
             running = false;
           },
@@ -923,7 +887,7 @@ export async function runInteractive(
         continue;
       }
 
-      await executeAgentTurn(trimmed, images);
+      await runAgentTurn(trimmed, images);
     }
   } finally {
     persistentPrompt.stop();

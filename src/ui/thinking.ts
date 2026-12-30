@@ -1,5 +1,5 @@
 import type { ThinkingDisplayMode } from "../config/types.ts";
-import { ANSI } from "./ansi.ts";
+import { ANSI, truncate } from "./ansi.ts";
 
 export interface ThinkingDisplayOptions {
   write: (text: string) => void;
@@ -12,12 +12,6 @@ export interface ThinkingDisplayOptions {
   columns?: number;
   tailLines?: number;
   now?: () => number;
-}
-
-function truncate(text: string, maxLen: number): string {
-  if (maxLen <= 1) return text.slice(0, Math.max(0, maxLen));
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen - 1)}…`;
 }
 
 function countWords(text: string): number {

@@ -13,7 +13,7 @@ import type { Tool, ToolContext, ToolResult } from "./types.ts";
 const execFileAsync = promisify(execFile);
 
 const MAX_OUTPUT_CHARS = 30_000;
-const IGNORED_DIRS = new Set([
+export const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
   "dist",

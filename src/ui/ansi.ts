@@ -23,6 +23,13 @@ export const ANSI = {
 // Matches SGR color codes and OSC 8 hyperlinks.
 const ANSI_REGEX = /\x1b(?:\[[0-9;]*m|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
+/** Shortens text to `maxLength` chars, ending with … when cut. */
+export function truncate(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 1) return text.slice(0, Math.max(0, maxLength));
+  return `${text.slice(0, maxLength - 1)}…`;
+}
+
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_REGEX, "");
 }

@@ -30,7 +30,7 @@ export type PromptOutput = NodeJS.WritableStream & {
   isTTY?: boolean;
 };
 
-export interface ReadPromptOptions {
+export interface InteractivePromptOptions {
   prompt: string;
   input?: PromptInput;
   output?: PromptOutput;
@@ -40,22 +40,16 @@ export interface ReadPromptOptions {
   ) => PromptSuggestionResult | Promise<PromptSuggestionResult>;
   clipboardImageReader?: () => Promise<ImageAttachment | null>;
   clipboardTextReader?: () => Promise<string | null>;
-  imagePathLoader?: (rawText: string) => Promise<ImageAttachment | null>;
   history?: string[];
   color?: boolean;
   /** Draw a horizontal stroke above and below the prompt (visual only). */
   border?: boolean;
   /** Optional status line rendered immediately beneath the input area. */
   footer?: string | (() => string | undefined);
-}
-
-export interface InteractivePromptOptions extends ReadPromptOptions {
   /** Called whenever the user presses Enter while a turn is active. */
   onQueue?: (result: PromptResult, queueLength: number) => void;
   /** Called when the user presses Ctrl+C on an empty buffer during an active turn. */
   onCancel?: () => void;
-  /** Called on EOF (Ctrl+D on empty buffer when idle, or stdin end). */
-  onEof?: () => void;
 }
 
 export interface InteractivePrompt {
@@ -88,7 +82,6 @@ export interface InteractivePrompt {
 export interface PromptResult {
   text: string;
   images: ImageAttachment[];
-  hadContent?: boolean;
   cancelled?: boolean;
   eof?: boolean;
   queued?: boolean;
@@ -202,81 +195,45 @@ export function formatImageMarker(
   return `[Image #${imageIndex}: ${ext}, ~${kb}KB${label}]`;
 }
 
-type BufferSegment =
-  | { kind: "text"; text: string }
+type BufferToken =
+  | { kind: "char"; ch: string }
   | { kind: "paste"; text: string; marker: string }
   | { kind: "image"; image: ImageAttachment; marker: string };
 
+const isSpace = (tok: BufferToken | undefined) =>
+  tok?.kind === "char" && /\s/.test(tok.ch);
+const isWordChar = (tok: BufferToken | undefined) =>
+  tok?.kind === "char" && !/\s/.test(tok.ch);
+const toChars = (str: string): BufferToken[] =>
+  [...str].map((ch) => ({ kind: "char", ch }));
+
 /**
- * Editable prompt buffer that represents typed text as individual chars
- * and pasted multiline blocks / images as atomic tokens so backspace removes
- * an entire attachment or paste cleanly while submitting sends the full text
- * and image payloads.
+ * Editable prompt buffer. Each typed char is one token, and each multiline
+ * paste or image is one atomic token, so backspace removes a whole paste or
+ * image while submitting still sends the full text and images.
  */
 export class PromptBuffer {
-  private segments: BufferSegment[] = [];
-  private cursor = 0; // index in display units where each paste/image marker counts as 1 unit? No: let's track segment/char cursor or keep simple:
-  // Actually, keeping a list of tokens where each char is 1 token or paste/image is 1 atomic token makes cursor movement super clean!
+  private tokens: BufferToken[] = [];
+  /** Index into `tokens`. */
+  private cursor = 0;
   private pasteCount = 0;
   private imageCount = 0;
 
-  private tokens(): Array<
-    | { kind: "char"; ch: string }
-    | { kind: "paste"; text: string; marker: string }
-    | { kind: "image"; image: ImageAttachment; marker: string }
-  > {
-    const out: Array<
-      | { kind: "char"; ch: string }
-      | { kind: "paste"; text: string; marker: string }
-      | { kind: "image"; image: ImageAttachment; marker: string }
-    > = [];
-    for (const seg of this.segments) {
-      if (seg.kind === "text") {
-        for (const ch of seg.text) out.push({ kind: "char", ch });
-      } else {
-        out.push(seg);
-      }
-    }
-    return out;
-  }
-
-  private setFromTokens(
-    toks: Array<
-      | { kind: "char"; ch: string }
-      | { kind: "paste"; text: string; marker: string }
-      | { kind: "image"; image: ImageAttachment; marker: string }
-    >,
-  ): void {
-    const next: BufferSegment[] = [];
-    for (const tok of toks) {
-      if (tok.kind === "char") {
-        const prev = next[next.length - 1];
-        if (prev && prev.kind === "text") {
-          prev.text += tok.ch;
-        } else {
-          next.push({ kind: "text", text: tok.ch });
-        }
-      } else {
-        next.push(tok);
-      }
-    }
-    this.segments = next;
-  }
-
   get tokenLength(): number {
-    return this.tokens().length;
+    return this.tokens.length;
   }
 
   isEmpty(): boolean {
-    return this.segments.length === 0;
+    return this.tokens.length === 0;
+  }
+
+  private insert(toks: BufferToken[]): void {
+    this.tokens.splice(this.cursor, 0, ...toks);
+    this.cursor += toks.length;
   }
 
   insertText(str: string): void {
-    const toks = this.tokens();
-    const chars = [...str].map((ch) => ({ kind: "char" as const, ch }));
-    toks.splice(this.cursor, 0, ...chars);
-    this.setFromTokens(toks);
-    this.cursor += chars.length;
+    this.insert(toChars(str));
   }
 
   insertPaste(rawText: string): string {
@@ -288,45 +245,27 @@ export class PromptBuffer {
     }
     this.pasteCount++;
     const marker = formatPasteMarker(normalized, this.pasteCount);
-    const toks = this.tokens();
-    toks.splice(this.cursor, 0, {
-      kind: "paste",
-      text: normalized,
-      marker,
-    });
-    this.setFromTokens(toks);
-    this.cursor += 1;
+    this.insert([{ kind: "paste", text: normalized, marker }]);
     return marker;
   }
 
   insertImage(image: ImageAttachment): string {
     this.imageCount++;
     const marker = formatImageMarker(this.imageCount, image);
-    const toks = this.tokens();
-    toks.splice(this.cursor, 0, {
-      kind: "image",
-      image,
-      marker,
-    });
-    this.setFromTokens(toks);
-    this.cursor += 1;
+    this.insert([{ kind: "image", image, marker }]);
     return marker;
   }
 
   backspace(): boolean {
     if (this.cursor === 0) return false;
-    const toks = this.tokens();
-    toks.splice(this.cursor - 1, 1);
-    this.setFromTokens(toks);
+    this.tokens.splice(this.cursor - 1, 1);
     this.cursor -= 1;
     return true;
   }
 
   deleteForward(): boolean {
-    const toks = this.tokens();
-    if (this.cursor >= toks.length) return false;
-    toks.splice(this.cursor, 1);
-    this.setFromTokens(toks);
+    if (this.cursor >= this.tokens.length) return false;
+    this.tokens.splice(this.cursor, 1);
     return true;
   }
 
@@ -337,43 +276,35 @@ export class PromptBuffer {
   }
 
   moveRight(): boolean {
-    if (this.cursor >= this.tokenLength) return false;
+    if (this.cursor >= this.tokens.length) return false;
     this.cursor += 1;
     return true;
   }
 
+  /** Start of the word before the cursor; a paste or image counts as one word. */
+  private wordStartBefore(): number {
+    let idx = this.cursor - 1;
+    if (this.tokens[idx].kind !== "char") return idx;
+    while (idx >= 0 && isSpace(this.tokens[idx])) idx--;
+    while (idx >= 0 && isWordChar(this.tokens[idx])) idx--;
+    return idx + 1;
+  }
+
   moveWordLeft(): boolean {
     if (this.cursor === 0) return false;
-    const toks = this.tokens();
-    let idx = this.cursor - 1;
-    if (toks[idx].kind !== "char") {
-      this.cursor = idx;
-      return true;
-    }
-    while (idx >= 0 && toks[idx].kind === "char" && /\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx--;
-    }
-    while (idx >= 0 && toks[idx].kind === "char" && !/\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx--;
-    }
-    this.cursor = idx + 1;
+    this.cursor = this.wordStartBefore();
     return true;
   }
 
   moveWordRight(): boolean {
-    const toks = this.tokens();
-    if (this.cursor >= toks.length) return false;
+    if (this.cursor >= this.tokens.length) return false;
     let idx = this.cursor;
-    if (toks[idx].kind !== "char") {
+    if (this.tokens[idx].kind !== "char") {
       this.cursor = idx + 1;
       return true;
     }
-    while (idx < toks.length && toks[idx].kind === "char" && !/\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx++;
-    }
-    while (idx < toks.length && toks[idx].kind === "char" && /\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx++;
-    }
+    while (idx < this.tokens.length && isWordChar(this.tokens[idx])) idx++;
+    while (idx < this.tokens.length && isSpace(this.tokens[idx])) idx++;
     this.cursor = idx;
     return true;
   }
@@ -383,48 +314,28 @@ export class PromptBuffer {
   }
 
   moveEnd(): void {
-    this.cursor = this.tokenLength;
+    this.cursor = this.tokens.length;
   }
 
   clear(): void {
-    this.segments = [];
+    this.tokens = [];
     this.cursor = 0;
   }
 
   killToEnd(): void {
-    const toks = this.tokens();
-    toks.splice(this.cursor);
-    this.setFromTokens(toks);
+    this.tokens.splice(this.cursor);
   }
 
   killToStart(): void {
-    const toks = this.tokens();
-    toks.splice(0, this.cursor);
-    this.setFromTokens(toks);
+    this.tokens.splice(0, this.cursor);
     this.cursor = 0;
   }
 
   deleteWordBack(): boolean {
     if (this.cursor === 0) return false;
-    const toks = this.tokens();
-    let idx = this.cursor - 1;
-    // If right after a paste/image token, remove just that token
-    if (toks[idx].kind !== "char") {
-      toks.splice(idx, 1);
-      this.setFromTokens(toks);
-      this.cursor = idx;
-      return true;
-    }
-    while (idx >= 0 && toks[idx].kind === "char" && /\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx--;
-    }
-    while (idx >= 0 && toks[idx].kind === "char" && !/\s/.test((toks[idx] as { kind: "char"; ch: string }).ch)) {
-      idx--;
-    }
-    const newCursor = idx + 1;
-    toks.splice(newCursor, this.cursor - newCursor);
-    this.setFromTokens(toks);
-    this.cursor = newCursor;
+    const start = this.wordStartBefore();
+    this.tokens.splice(start, this.cursor - start);
+    this.cursor = start;
     return true;
   }
 
@@ -432,57 +343,40 @@ export class PromptBuffer {
    * Plain typed text up to cursor (used for `@path` tab completion).
    */
   getTextBeforeCursor(): string {
-    const toks = this.tokens().slice(0, this.cursor);
-    return toks
+    return this.tokens
+      .slice(0, this.cursor)
       .map((t) => (t.kind === "char" ? t.ch : t.marker))
       .join("");
   }
 
   replaceBeforeCursor(oldSuffix: string, replacement: string): void {
-    const toks = this.tokens();
     const removeCount = [...oldSuffix].length;
     if (removeCount > this.cursor) return;
-    const start = this.cursor - removeCount;
-    const repChars = [...replacement].map((ch) => ({
-      kind: "char" as const,
-      ch,
-    }));
-    toks.splice(start, removeCount, ...repChars);
-    this.setFromTokens(toks);
-    this.cursor = start + repChars.length;
+    this.cursor -= removeCount;
+    this.tokens.splice(this.cursor, removeCount);
+    this.insertText(replacement);
   }
 
   getDisplayInfo(): { display: string; cursorOffset: number } {
-    const toks = this.tokens();
     let display = "";
     let cursorOffset = 0;
-    for (let i = 0; i < toks.length; i++) {
-      const tok = toks[i];
+    this.tokens.forEach((tok, i) => {
       const chunk = tok.kind === "char" ? tok.ch : tok.marker;
-      if (i < this.cursor) {
-        cursorOffset += chunk.length;
-      }
+      if (i < this.cursor) cursorOffset += chunk.length;
       display += chunk;
-    }
+    });
     return { display, cursorOffset };
   }
 
   buildPayload(): { text: string; images: ImageAttachment[] } {
-    const parts: string[] = [];
+    let text = "";
     const images: ImageAttachment[] = [];
-    for (const seg of this.segments) {
-      if (seg.kind === "text") {
-        parts.push(seg.text);
-      } else if (seg.kind === "paste") {
-        parts.push(seg.text);
-      } else if (seg.kind === "image") {
-        images.push(seg.image);
-      }
+    for (const tok of this.tokens) {
+      if (tok.kind === "char") text += tok.ch;
+      else if (tok.kind === "paste") text += tok.text;
+      else images.push(tok.image);
     }
-    return {
-      text: parts.join(""),
-      images,
-    };
+    return { text, images };
   }
 }
 
@@ -570,35 +464,10 @@ function formatPreviewLines(
 export function createInteractivePrompt(
   options: InteractivePromptOptions,
 ): InteractivePrompt {
-  return createPromptEngine(options, false).controller;
-}
-
-/**
- * Interactive single-turn prompt reader with:
- * - Terminal bracketed paste (`\x1b[?2004h` / `\x1b[200~...\x1b[201~`) so long
- *   multiline text & quotes are buffered as one prompt instead of submitting on `\n`
- * - Automatic image detection when pasting an image file path (drag-and-drop / Finder copy)
- * - Clipboard image paste via `Ctrl+V` / `Ctrl+Y` (and fallback when `Cmd+V` yields an empty paste)
- * - `@path` Tab completion
- * - History navigation (Up/Down)
- */
-export async function readInteractivePrompt(
-  options: ReadPromptOptions,
-): Promise<PromptResult> {
-  const { controller, oneShotPromise } = createPromptEngine(options, true);
-  controller.start();
-  return oneShotPromise;
-}
-
-function createPromptEngine(
-  options: InteractivePromptOptions,
-  oneShot: boolean,
-): { controller: InteractivePrompt; oneShotPromise: Promise<PromptResult> } {
   const input: PromptInput = options.input ?? process.stdin;
   const output: PromptOutput = options.output ?? process.stdout;
   const clipboardReader = options.clipboardImageReader ?? readClipboardImage;
   const clipboardTextReader = options.clipboardTextReader ?? readClipboardText;
-  const imagePathLoader = options.imagePathLoader ?? tryLoadImageFromPastedPath;
   const history = options.history ?? [];
   const useColor = options.color ?? Boolean(output.isTTY && !process.env.NO_COLOR);
 
@@ -632,11 +501,6 @@ function createPromptEngine(
 
   const queued: PromptResult[] = [];
   let readWaiter: ((result: PromptResult) => void) | null = null;
-
-  let resolveOneShot!: (result: PromptResult) => void;
-  const oneShotPromise = new Promise<PromptResult>((resolve) => {
-    resolveOneShot = resolve;
-  });
 
   let lastCols = Math.max(20, output.columns ?? 80);
 
@@ -714,10 +578,7 @@ function createPromptEngine(
     return out;
   };
 
-  const buildInputFrame = (
-    cols: number,
-    opts: { clearPreviewOnly?: boolean } = {},
-  ): string => {
+  const buildInputFrame = (cols: number): string => {
     const { display, cursorOffset } = buf.getDisplayInfo();
     const showBorder = Boolean(options.border);
     const stroke = showBorder
@@ -773,7 +634,6 @@ function createPromptEngine(
     targetRow += targetRowInLast;
 
     const previewLines =
-      !opts.clearPreviewOnly &&
       !previewHidden &&
       activeSuggestions.items.length > 0
         ? formatPreviewLines(activeSuggestions.items, selectedSuggestion, cols, useColor)
@@ -807,21 +667,15 @@ function createPromptEngine(
     return frame;
   };
 
-  const render = (opts: { clearPreviewOnly?: boolean; finalize?: boolean } = {}) => {
+  const render = () => {
     if (!isVisible()) return;
     const cols = Math.max(20, output.columns ?? 80);
-
-    if (opts.finalize) {
-      const erase = buildEraseInput();
-      output.write(`${erase}${buildFinalizedPrompt(cols)}`);
-      return;
-    }
 
     // Buffer the entire frame into a single write, wrapped in synchronized
     // output (DEC mode 2026) and cursor hide/show so terminals never paint
     // intermediate cursor positions while clearing/redrawing.
     const erase = rendered ? buildEraseInput() : "\r\x1b[J";
-    const frame = `\x1b[?2026h\x1b[?25l${erase}${buildInputFrame(cols, opts)}\x1b[?25h\x1b[?2026l`;
+    const frame = `\x1b[?2026h\x1b[?25l${erase}${buildInputFrame(cols)}\x1b[?25h\x1b[?2026l`;
     output.write(frame);
   };
 
@@ -880,11 +734,6 @@ function createPromptEngine(
   };
 
   const deliverResult = (result: PromptResult) => {
-    if (oneShot) {
-      controller.stop();
-      resolveOneShot(result);
-      return;
-    }
     const waiter = readWaiter;
     readWaiter = null;
     if (waiter) {
@@ -941,7 +790,7 @@ function createPromptEngine(
     }
 
     // If the pasted payload is a path to an image file (drag-and-drop / Finder copy), attach it as an image
-    const imgFromPath = await imagePathLoader(rawPaste);
+    const imgFromPath = await tryLoadImageFromPastedPath(rawPaste);
     if (!isVisible()) return;
     if (imgFromPath) {
       buf.insertImage(imgFromPath);
@@ -958,7 +807,7 @@ function createPromptEngine(
     const clipText = await clipboardTextReader();
     if (!isVisible()) return true;
     if (clipText) {
-      const imgFromPath = await imagePathLoader(clipText);
+      const imgFromPath = await tryLoadImageFromPastedPath(clipText);
       if (!isVisible()) return true;
       if (imgFromPath) {
         buf.insertImage(imgFromPath);
@@ -973,15 +822,7 @@ function createPromptEngine(
 
   const handleClipboardPasteKey = async () => {
     const pasted = await pasteFromClipboard();
-    if (!pasted) {
-      if (oneShot) {
-        render({ clearPreviewOnly: true, finalize: true });
-        output.write("[clipboard is empty]\n");
-        render();
-      } else {
-        controller.writeAbove("[clipboard is empty]");
-      }
-    }
+    if (!pasted) controller.writeAbove("[clipboard is empty]");
   };
 
   const handleTab = async () => {
@@ -1015,14 +856,8 @@ function createPromptEngine(
     if (lcp.length > substring.length) {
       buf.replaceBeforeCursor(substring, lcp);
     }
-    if (oneShot) {
-      render({ clearPreviewOnly: true, finalize: true });
-      output.write(`${candidates.join("  ")}\n`);
-      await refreshAndRender();
-    } else {
-      controller.writeAbove(candidates.join("  "));
-      await refreshAndRender();
-    }
+    controller.writeAbove(candidates.join("  "));
+    await refreshAndRender();
   };
 
   const processKeySequence = async (seq: string) => {
@@ -1030,16 +865,6 @@ function createPromptEngine(
 
     // Ctrl+C
     if (seq === "\x03") {
-      if (oneShot) {
-        render({ clearPreviewOnly: true, finalize: true });
-        deliverResult({
-          text: "",
-          images: [],
-          hadContent: !buf.isEmpty(),
-          cancelled: true,
-        });
-        return;
-      }
       if (!buf.isEmpty()) {
         resetDraft();
         render();
@@ -1049,12 +874,7 @@ function createPromptEngine(
         options.onCancel?.();
         return;
       }
-      deliverResult({
-        text: "",
-        images: [],
-        hadContent: false,
-        cancelled: true,
-      });
+      deliverResult({ text: "", images: [], cancelled: true });
       return;
     }
 
@@ -1070,15 +890,7 @@ function createPromptEngine(
     // Ctrl+D on empty buffer -> EOF
     if (seq === "\x04") {
       if (buf.isEmpty()) {
-        if (oneShot) {
-          render({ clearPreviewOnly: true, finalize: true });
-          deliverResult({ text: "", images: [], eof: true });
-          return;
-        }
-        if (turnActive) {
-          return;
-        }
-        options.onEof?.();
+        if (turnActive) return;
         deliverResult({ text: "", images: [], eof: true });
         return;
       }
@@ -1095,11 +907,6 @@ function createPromptEngine(
     // Enter (\r or \n)
     if (seq === "\r" || seq === "\n") {
       const { text, images } = buf.buildPayload();
-      if (oneShot) {
-        render({ clearPreviewOnly: true, finalize: true });
-        deliverResult({ text, images });
-        return;
-      }
       if (!text.trim() && images.length === 0) {
         return;
       }
@@ -1407,13 +1214,11 @@ function createPromptEngine(
       enqueue(async () => {
         await handleCompletePaste(payload);
         const { text, images } = buf.buildPayload();
-        options.onEof?.();
         deliverResult({ text, images, eof: true });
       });
     } else {
       enqueue(() => {
         const { text, images } = buf.buildPayload();
-        options.onEof?.();
         deliverResult({ text, images, eof: true });
       });
     }
@@ -1432,7 +1237,7 @@ function createPromptEngine(
       if (stopped) return;
       stopped = true;
       if (started && suspendDepth === 0) {
-        if (!oneShot && (rendered || transientRows > 0)) {
+        if (rendered || transientRows > 0) {
           output.write(buildEraseAll());
         }
         detachListeners();
@@ -1579,7 +1384,7 @@ function createPromptEngine(
     },
   };
 
-  return { controller, oneShotPromise };
+  return controller;
 }
 
 function longestCommonPrefix(strings: string[]): string {
