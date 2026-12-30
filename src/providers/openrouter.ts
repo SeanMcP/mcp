@@ -152,6 +152,7 @@ function toOpenAIMessages(messages: Message[]): OpenAIMessage[] {
 }
 
 interface SseDeltaChunk {
+  error?: { message?: string; code?: number | string };
   choices?: Array<{
     finish_reason?: string | null;
     delta?: {
@@ -198,6 +199,11 @@ export async function parseOpenAISseStream(
       chunk = JSON.parse(payload) as SseDeltaChunk;
     } catch {
       return;
+    }
+
+    if (chunk.error) {
+      const code = chunk.error.code ? ` (${chunk.error.code})` : "";
+      throw new Error(`Stream error${code}: ${chunk.error.message ?? "unknown error"}`);
     }
 
     if (chunk.usage) {
@@ -250,21 +256,26 @@ export async function parseOpenAISseStream(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    let newlineIndex = buffer.indexOf("\n");
-    while (newlineIndex !== -1) {
-      const line = buffer.slice(0, newlineIndex);
-      buffer = buffer.slice(newlineIndex + 1);
-      processLine(line);
-      newlineIndex = buffer.indexOf("\n");
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        processLine(line);
+        newlineIndex = buffer.indexOf("\n");
+      }
     }
-  }
 
-  if (buffer.trim()) processLine(buffer);
+    if (buffer.trim()) processLine(buffer);
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  }
 
   const toolCalls = [...toolCallMap.entries()]
     .sort((a, b) => a[0] - b[0])
