@@ -944,6 +944,53 @@ describe("bracketed paste & image attachments", () => {
     prompt.stop();
   });
 
+  it("replaces spinner status frames in place instead of committing a new line per frame", () => {
+    const input = new PassThrough() as PassThrough & PromptInput;
+    input.isTTY = true;
+    input.setRawMode = () => {};
+    const chunks: string[] = [];
+    const output = new PassThrough() as PassThrough & PromptOutput;
+    output.columns = 40;
+    output.isTTY = true;
+    output.on("data", (c) => chunks.push(c.toString("utf8")));
+
+    const prompt = createInteractivePrompt({
+      prompt: "› ",
+      input,
+      output,
+      color: false,
+    });
+
+    prompt.start();
+    chunks.length = 0;
+    prompt.writeStatus("⠋ Thinking...");
+    prompt.writeStatus("⠙ Thinking...");
+    prompt.writeStatus("⠹ Thinking...");
+
+    const rendered = chunks.join("");
+    assert.equal(
+      rendered.split("Thinking...\n").length - 1,
+      0,
+      `Spinner frames were committed with a newline: ${JSON.stringify(rendered)}`,
+    );
+    for (const frame of ["⠋", "⠙"]) {
+      const idx = rendered.lastIndexOf(`${frame} Thinking...`);
+      assert.ok(idx !== -1, `Missing spinner frame ${frame}`);
+      const after = rendered.slice(idx);
+      assert.ok(
+        after.includes("\x1b[J"),
+        `Previous spinner frame ${frame} was not erased before the next draw: ${JSON.stringify(rendered)}`,
+      );
+    }
+    assert.ok(
+      rendered.includes("⠹ Thinking..."),
+      `Expected the latest spinner frame to stay visible: ${JSON.stringify(rendered)}`,
+    );
+
+    prompt.clearStatus();
+    prompt.stop();
+  });
+
   it("handles split-chunk bracketed paste starting with standalone ESC without premature submit", async () => {
     const input = new PassThrough() as PassThrough & PromptInput;
     input.isTTY = true;
